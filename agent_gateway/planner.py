@@ -43,7 +43,7 @@ def _parse_tool_content(content: str) -> dict[str, Any]:
 
 def plan(messages: list[dict[str, Any]], manifest: dict[str, Any]) -> dict[str, Any]:
     user_text = ""
-    for m in messages:
+    for m in reversed(messages):
         if m.get("role") == "user":
             user_text = str(m.get("content", ""))
             break
