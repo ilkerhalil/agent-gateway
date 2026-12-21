@@ -1,0 +1,52 @@
+# Tool registry for the stage-1 gateway. A new tool is closed (not listed) until
+# its owner adds it here; agents only get the subset listed in their manifest.
+tools:
+  card.ekstre_getir:
+    write: false
+    external: false
+    exfil: false
+    environment: prod
+    handler: card_ekstre
+    fields: [donem_borcu, son_odeme, kart_no]
+  kb.search:
+    write: false
+    external: false
+    exfil: false
+    environment: prod
+    handler: kb_search
+    fields: [rule_id, title, text]
+  web.fetch:
+    write: false
+    external: true
+    exfil: false
+    environment: prod
+    handler: web_fetch
+    fields: [url, text]
+  card.taksitlendir:
+    write: true
+    external: false
+    exfil: false
+    environment: prod
+    handler: card_taksitlendir
+    fields: [plan, aylik]
+  card.limit_artir:
+    write: true
+    external: false
+    exfil: false
+    environment: prod
+    handler: card_limit_artir
+    fields: [limit]
+  email.send:
+    write: true
+    external: false
+    exfil: true
+    environment: prod
+    handler: email_send
+    fields: [sent]
+  jira.create_issue:
+    write: true
+    external: false
+    exfil: false
+    environment: prod
+    handler: jira_create_issue
+    fields: [key, url]
