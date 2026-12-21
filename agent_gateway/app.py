@@ -15,7 +15,7 @@ from typing import Any
 
 import httpx
 import yaml
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
@@ -213,7 +213,10 @@ def agent_state(agent: str) -> dict[str, Any]:
 
 
 @app.post("/v1/approvals", status_code=201)
-def create_approval(body: ApprovalIn) -> dict[str, Any]:
+def create_approval(body: ApprovalIn, request: Request) -> Any:
+    expected = os.environ.get("GATEWAY_APPROVAL_TOKEN", "")
+    if expected and request.headers.get("authorization") != f"Bearer {expected}":
+        return JSONResponse(status_code=401, content={"error": "unauthorized", "message": "approval token required"})
     if body.args is None and body.args_digest is None:
         return JSONResponse(status_code=422, content={"error": "args_or_args_digest_required"})
     digest = body.args_digest or args_digest(body.tool, body.args or {})
@@ -293,6 +296,8 @@ def call_tool(body: ToolCallIn) -> Any:
                         "rule": rule,
                         "message": message,
                         "args_digest": digest,
+                        "tool": body.tool,
+                        "args": body.args,
                     },
                 )
             ok, why = _valid_approval(con, body, digest)

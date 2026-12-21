@@ -8,6 +8,7 @@ Araç kapısı + model kapısı; agent'ın dış dünyaya tek çıkışı.
   `args_digest`'e bağlı onay (`POST /v1/approvals`).
 - Çıktı: araç `fields` listesinden seçilir; kart/telefon/secret maskelenir.
 - `POST /v1/agents/{agent}/freeze|GET ...`; `POST /v1/model/complete` (MODEL_MODE=stub deterministik planlayıcı; `http` ile `MODEL_BASE_URL` OpenAI uyumlu LiteLLM/vLLM).
+- `POST /v1/approvals` `GATEWAY_APPROVAL_TOKEN` ayarlıysa `Authorization: Bearer` ister; onay isteği (`approval_required`) `tool` ve `args` alanlarını da taşır (platform-api köprüsü bunları kullanır).
 - `trace_taint` dış içerik okunduktan sonra trace'i kirli işaretler; kural 3 sonraki yazmalarda devreye girer.
 - Kalıcılık: `GATEWAY_DB` (SQLite). Araç listesi: `agent_gateway/tools.yaml`.
 - Test: `.venv/bin/pytest agent-gateway/tests -q`.
