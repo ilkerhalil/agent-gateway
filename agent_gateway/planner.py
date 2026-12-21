@@ -53,6 +53,8 @@ def plan(messages: list[dict[str, Any]], manifest: dict[str, Any]) -> dict[str, 
         if payload.get("decision") == "deny":
             return _final(f"Bu işlemi yapamam: {payload.get('message', 'izin yok')}")
         result = payload.get("result") or {}
+        if isinstance(result, dict) and "answer" in result:
+            return _final(f"Uzman yanıtı: {result['answer']}")
         if isinstance(result, dict) and "donem_borcu" in result:
             return _final(f"Ekstre borcunuz {result['donem_borcu']}, son ödeme {result['son_odeme']}.")
         if isinstance(result, dict) and "text" in result:
@@ -66,6 +68,9 @@ def plan(messages: list[dict[str, Any]], manifest: dict[str, Any]) -> dict[str, 
         return _final("İşlem tamamlandı.")
 
     lowered = user_text.lower()
+    if "danış" in lowered or "danis" in lowered or "uzman" in lowered:
+        child_text = user_text.replace("uzmana danış", "").replace("uzmana danis", "").replace("danış", "").replace("uzman", "").strip()
+        return _tool_call("agent.peer_call", {"agent": "claim-triage", "input": child_text or user_text})
     if "ekstre" in lowered or "borç" in lowered or "borc" in lowered:
         return _tool_call("card.ekstre_getir", {"kart_son4": "4821"})
     if "limit" in lowered:

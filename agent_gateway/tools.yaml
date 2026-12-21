@@ -57,3 +57,10 @@ tools:
     environment: prod
     handler: github_create_issue
     fields: [number, url]
+  agent.peer_call:
+    write: false
+    external: false
+    exfil: false
+    environment: prod
+    handler: peer_call
+    fields: [answer, status, trace_id]

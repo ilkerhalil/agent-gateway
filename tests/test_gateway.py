@@ -142,3 +142,45 @@ def test_model_gate_stub_and_freeze(tmp_path, monkeypatch):
 
     client.post(f"/v1/agents/{AGENT}/freeze", json={"frozen": True})
     assert client.post("/v1/model/complete", json=body).status_code == 403
+
+
+def test_agentgateway_discovery_and_adapter_contract(tmp_path, monkeypatch):
+    import agent_gateway.app as gw
+    client = _client(tmp_path, monkeypatch)
+    names = [t["name"] for t in client.get("/v1/agentgateway/tools").json()["tools"]]
+    assert "card.ekstre_getir" in names and "agent.peer_call" in names
+    manifest = _manifest(["card.ekstre_getir"])
+    body = {"trace_id": "tkp_ad", "agent": AGENT, "manifest": manifest,
+            "messages": [{"role": "user", "content": "merhaba"}]}
+    monkeypatch.delenv("LANGGRAPH_URL", raising=False)
+    monkeypatch.setenv("MODEL_MODE", "langgraph")
+    assert client.post("/v1/model/complete", json=body).status_code == 503
+
+    class Resp:
+        status_code = 200
+
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"message": {"role": "assistant", "content": "adapter yanıtı", "tool_calls": []},
+                    "usage": {"prompt_tokens": 5, "completion_tokens": 2}}
+
+    class Fake:
+        def __init__(self, *a, **k):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def post(self, url, json=None):
+            assert url.endswith("/v1/complete")
+            return Resp()
+
+    monkeypatch.setenv("LANGGRAPH_URL", "http://langgraph.local")
+    monkeypatch.setattr(gw.httpx, "Client", Fake)
+    out = client.post("/v1/model/complete", json=body)
+    assert out.status_code == 200 and out.json()["message"]["content"] == "adapter yanıtı"

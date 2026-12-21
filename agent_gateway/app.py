@@ -41,7 +41,7 @@ def _connect() -> sqlite3.Connection:
         CREATE TABLE IF NOT EXISTS approval (
             approval_id TEXT PRIMARY KEY, trace_id TEXT NOT NULL, tool TEXT NOT NULL,
             args_digest TEXT NOT NULL, approved_by TEXT NOT NULL, single_use INTEGER NOT NULL,
-            expires_at TEXT NOT NULL, used_at TEXT
+            expires_at TEXT NOT NULL, used_at TEXT, docket_approval_id TEXT
         );
         CREATE TABLE IF NOT EXISTS trace_taint (trace_id TEXT PRIMARY KEY, tainted INTEGER NOT NULL DEFAULT 0);
         CREATE TABLE IF NOT EXISTS gate_log (
@@ -50,6 +50,10 @@ def _connect() -> sqlite3.Connection:
         );
         """
     )
+    try:
+        con.execute("ALTER TABLE approval ADD COLUMN docket_approval_id TEXT")
+    except sqlite3.OperationalError:
+        pass
     return con
 
 
@@ -130,6 +134,43 @@ def _github_create_issue(a: dict[str, Any]) -> dict[str, Any]:
         return {"number": 0, "url": "", "error": str(exc)[:200]}
 
 
+def _peer_call(body: Any, ctx: dict[str, Any]) -> dict[str, Any]:
+    """A2A tool: invoke a peer agent through platform-api and surface its result in this trace chain."""
+    args = body.args or {}
+    target = str(args.get("agent") or "")
+    if not target:
+        return {"answer": "", "status": "error", "trace_id": ""}
+    chain = list(ctx.get("chain") or [body.agent])
+    if target in chain or len(chain) >= 4:
+        return {"answer": "A2A zincir sınırı aşıldı", "status": "error", "trace_id": ""}
+    base = os.environ.get("PLATFORM_API_URL", "http://127.0.0.1:8401").rstrip("/")
+    token = os.environ.get("PLATFORM_API_TOKEN", "")
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    payload = {
+        "request_no": f"{body.trace_id}-peer-{uuid.uuid4().hex[:8]}", "agent": target,
+        "input": str(args.get("input") or ""), "caller": {"type": "agent", "id": body.agent},
+        "environment": ctx.get("environment", "pilot"), "pilot_group": ctx.get("pilot_group"),
+        "parent_trace_id": body.trace_id, "chain": chain,
+    }
+    terminal = {"tamamlandi", "basarisiz", "durduruldu", "iptal_edildi", "reddedildi", "onay_bekliyor"}
+    try:
+        with httpx.Client(timeout=10.0, headers=headers) as client:
+            res = client.post(base + "/v1/tasks", json=payload)
+            if res.status_code not in (200, 201):
+                return {"answer": f"peer hata {res.status_code}", "status": "error", "trace_id": ""}
+            task = res.json()
+            task_id = task["task_id"]
+            for _ in range(300):
+                cur = client.get(base + f"/v1/tasks/{task_id}").json()
+                if cur.get("status") in terminal:
+                    return {"answer": cur.get("result") or cur.get("error") or "", "status": cur.get("status", ""),
+                            "trace_id": cur.get("trace_id", "")}
+                time.sleep(0.1)
+            return {"answer": "peer zaman aşımı", "status": "error", "trace_id": task.get("trace_id", "")}
+    except Exception as exc:  # noqa: BLE001 - peer failure is returned to the planner
+        return {"answer": str(exc)[:200], "status": "error", "trace_id": ""}
+
+
 # --- deterministic internal systems (stage 1 stubs; replace with real clients) ---
 def _handlers() -> dict[str, Any]:
     return {
@@ -173,6 +214,7 @@ class ApprovalIn(BaseModel):
     approved_by: str
     single_use: bool = True
     expires_at: str | None = None
+    docket_approval_id: str | None = None
 
 
 class FreezeIn(BaseModel):
@@ -218,6 +260,24 @@ def _valid_approval(con: sqlite3.Connection, body: ToolCallIn, digest: str) -> t
     if expires <= datetime.now(timezone.utc):
         return False, "approval_expired"
     if row["single_use"]:
+        docket_id = row["docket_approval_id"] if "docket_approval_id" in row.keys() else None
+        if docket_id:
+            base = os.environ.get("DOCKET_URL", "").rstrip("/")
+            if not base:
+                return False, "docket_not_configured"
+            key = os.environ.get("DOCKET_RUNTIME_API_KEY") or os.environ.get("DOCKET_API_KEY", "")
+            try:
+                res = httpx.post(
+                    f"{base}/v1/runtime-approvals/{docket_id}/consume",
+                    json={"tenant": os.environ.get("DOCKET_TENANT", "denizbank"), "trace_id": body.trace_id,
+                          "tool": body.tool, "args_digest": digest},
+                    headers={"Authorization": f"Bearer {key}"} if key else {},
+                    timeout=5.0,
+                )
+            except Exception:  # noqa: BLE001 - docket unreachable is fail-closed
+                return False, "docket_unreachable"
+            if res.status_code != 200:
+                return False, "docket_approval_not_usable"
         con.execute(
             "UPDATE approval SET used_at=? WHERE approval_id=?",
             (datetime.now(timezone.utc).isoformat(), body.approval_id),
@@ -267,8 +327,10 @@ def create_approval(body: ApprovalIn, request: Request) -> Any:
     con = _connect()
     try:
         con.execute(
-            "INSERT INTO approval VALUES (?,?,?,?,?,?,?,NULL)",
-            (approval_id, body.trace_id, body.tool, digest, body.approved_by, int(body.single_use), expires),
+            "INSERT INTO approval (approval_id,trace_id,tool,args_digest,approved_by,single_use,expires_at,used_at,docket_approval_id) "
+            "VALUES (?,?,?,?,?,?,?,NULL,?)",
+            (approval_id, body.trace_id, body.tool, digest, body.approved_by, int(body.single_use), expires,
+             body.docket_approval_id),
         )
         con.commit()
         return {
@@ -279,6 +341,7 @@ def create_approval(body: ApprovalIn, request: Request) -> Any:
             "approved_by": body.approved_by,
             "single_use": body.single_use,
             "expires_at": expires,
+            "docket_approval_id": body.docket_approval_id,
         }
     finally:
         con.close()
@@ -346,8 +409,11 @@ def call_tool(body: ToolCallIn) -> Any:
             if not ok:
                 return _deny(con, body, requires[0][0], why)
 
-        handler = _handlers()[tool["handler"]]
-        raw = handler(body.args)
+        handler_name = tool["handler"]
+        if handler_name == "peer_call":
+            raw = _peer_call(body, ctx)
+        else:
+            raw = _handlers()[handler_name](body.args)
         masked = mask_value(raw)
         allowed_fields = list(tool.get("fields", []))
         requested = body.fields if body.fields is not None else allowed_fields
@@ -372,6 +438,15 @@ def call_tool(body: ToolCallIn) -> Any:
         con.close()
 
 
+@app.get("/v1/agentgateway/tools")
+def agentgateway_tools() -> dict[str, Any]:
+    """Agentgateway-compatible discovery: tool metadata only (no handlers or secrets)."""
+    return {"tools": [{"name": name, "write": bool(meta.get("write")), "external": bool(meta.get("external")),
+                       "exfil": bool(meta.get("exfil")), "environment": meta.get("environment", "prod"),
+                       "fields": list(meta.get("fields") or [])}
+                      for name, meta in sorted(_tools().items())]}
+
+
 @app.post("/v1/model/complete")
 def complete_model(body: ModelIn) -> Any:
     con = _connect()
@@ -385,6 +460,23 @@ def complete_model(body: ModelIn) -> Any:
         con.close()
 
     mode = os.environ.get("MODEL_MODE", "stub")
+    if mode in {"langgraph", "copilot"}:
+        env_key = "LANGGRAPH_URL" if mode == "langgraph" else "COPILOT_URL"
+        adapter_url = os.environ.get(env_key, "").rstrip("/")
+        if not adapter_url:
+            return JSONResponse(status_code=503, content={"error": "adapter_url_missing", "adapter": mode})
+        try:
+            with httpx.Client(timeout=float(os.environ.get("MODEL_TIMEOUT_SECONDS", "30"))) as client:
+                res = client.post(adapter_url + "/v1/complete", json={
+                    "agent": agent, "messages": body.messages, "manifest": body.manifest, "tools": body.tools,
+                })
+                res.raise_for_status()
+                data = res.json()
+        except Exception as exc:  # noqa: BLE001
+            return JSONResponse(status_code=502, content={"error": "adapter_failed", "adapter": mode, "message": str(exc)[:200]})
+        if isinstance(data, dict) and isinstance(data.get("message"), dict):
+            return data
+        return JSONResponse(status_code=502, content={"error": "adapter_protocol_invalid", "adapter": mode})
     if mode != "http":
         return planner.plan(body.messages, body.manifest)
 
