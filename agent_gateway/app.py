@@ -89,6 +89,47 @@ def mask_value(value: Any, key: str = "") -> Any:
     return value
 
 
+def _jira_create_issue(a: dict[str, Any]) -> dict[str, Any]:
+    base = os.environ.get("JIRA_BASE_URL", "").rstrip("/")
+    email = os.environ.get("JIRA_EMAIL", "")
+    token = os.environ.get("JIRA_API_TOKEN", "")
+    if not (base and email and token):
+        return {"key": "KART-999", "url": "https://jira.invalid/KART-999"}
+    project = os.environ.get("JIRA_PROJECT", "KART")
+    try:
+        res = httpx.post(
+            base + "/rest/api/2/issue", auth=(email, token), timeout=10.0,
+            json={"fields": {"project": {"key": project}, "summary": str(a.get("summary") or "Agent talebi"),
+                             "description": str(a.get("description") or a.get("body") or ""),
+                             "issuetype": {"name": str(a.get("issuetype") or "Task")}}},
+        )
+        res.raise_for_status()
+        data = res.json()
+        key = str(data.get("key", ""))
+        return {"key": key, "url": f"{base}/browse/{key}"}
+    except Exception as exc:  # noqa: BLE001 - configured upstream failure is returned as an empty result
+        return {"key": "", "url": "", "error": str(exc)[:200]}
+
+
+def _github_create_issue(a: dict[str, Any]) -> dict[str, Any]:
+    token = os.environ.get("GITHUB_TOKEN", "")
+    repo = os.environ.get("GITHUB_REPO", "")
+    if not (token and repo):
+        return {"number": 1, "url": "https://github.invalid/issues/1"}
+    try:
+        res = httpx.post(
+            f"https://api.github.com/repos/{repo}/issues",
+            headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json"},
+            json={"title": str(a.get("title") or "Agent talebi"), "body": str(a.get("body") or "")},
+            timeout=10.0,
+        )
+        res.raise_for_status()
+        data = res.json()
+        return {"number": int(data.get("number", 0)), "url": str(data.get("html_url", ""))}
+    except Exception as exc:  # noqa: BLE001
+        return {"number": 0, "url": "", "error": str(exc)[:200]}
+
+
 # --- deterministic internal systems (stage 1 stubs; replace with real clients) ---
 def _handlers() -> dict[str, Any]:
     return {
@@ -107,7 +148,8 @@ def _handlers() -> dict[str, Any]:
         "card_taksitlendir": lambda a: {"plan": f"{a.get('taksit', 6)} taksit açıldı", "aylik": "2.000 TL"},
         "card_limit_artir": lambda a: {"limit": f"{a.get('yeni_limit', 0)} TL"},
         "email_send": lambda a: {"sent": True},
-        "jira_create_issue": lambda a: {"key": "KART-999", "url": "https://jira.invalid/KART-999"},
+        "jira_create_issue": _jira_create_issue,
+        "github_create_issue": _github_create_issue,
     }
 
 

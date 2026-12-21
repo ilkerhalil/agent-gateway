@@ -50,3 +50,10 @@ tools:
     environment: prod
     handler: jira_create_issue
     fields: [key, url]
+  github.create_issue:
+    write: true
+    external: false
+    exfil: false
+    environment: prod
+    handler: github_create_issue
+    fields: [number, url]
