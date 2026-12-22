@@ -1,0 +1,46 @@
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env: {POSTGRES_PASSWORD: dev}
+        ports: ["55432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-retries 20
+    env:
+      TOKEN: ${{ secrets.SIBLINGS_TOKEN || github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {path: agent-gateway}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/platform-ops", path: platform-ops, token: "${{ env.TOKEN }}"}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/agent-registry-sdk", path: agent-registry-sdk, token: "${{ env.TOKEN }}"}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/agent-registry", path: agent-registry, token: "${{ env.TOKEN }}"}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/agent-catalog", path: agent-catalog, token: "${{ env.TOKEN }}"}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/agent-runner", path: agent-runner, token: "${{ env.TOKEN }}"}
+      - uses: actions/checkout@v4
+        with: {repository: "${{ github.repository_owner }}/evalkit", path: evalkit, token: "${{ env.TOKEN }}"}
+      - uses: astral-sh/setup-uv@v5
+        with: {python-version: "3.12"}
+      - working-directory: agent-gateway
+        run: |
+          uv sync --frozen
+          uv run ruff check .
+          uv run mypy
+          # The end to end tests start agentgateway and LiteLLM containers themselves.
+          uv run pytest
+          docker build \
+            --build-context contracts=../platform-ops/contracts \
+            --build-context sdk=../agent-registry-sdk \
+            -t policy-service .

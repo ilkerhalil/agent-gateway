@@ -1,0 +1,4 @@
+# One LiteLLM team per owner team in agent-catalog. Monthly budget in USD.
+teams:
+  claims-team:
+    monthly_budget_usd: 100

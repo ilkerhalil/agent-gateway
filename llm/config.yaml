@@ -1,0 +1,20 @@
+# LiteLLM v1.114.2. Model names are the ids of docket's model catalog: pinned, never "latest".
+model_list:
+  - model_name: kurum-ici-llm@2026-09
+    litellm_params:
+      model: hosted_vllm/kurum-ici-llm-2026-09
+      api_base: os.environ/VLLM_API_BASE
+      api_key: os.environ/VLLM_API_KEY
+      # Both prices, always: a missing one counts as 0 and the budget stops working.
+      input_cost_per_token: 0.000001
+      output_cost_per_token: 0.000002
+# Models that see customer data get no fallback: when they are down the call fails.
+router_settings:
+  num_retries: 0
+general_settings:
+  master_key: os.environ/LITELLM_MASTER_KEY
+  database_url: os.environ/DATABASE_URL
+  store_prompts_in_spend_logs: false
+litellm_settings:
+  callbacks: [revocation_hook.freeze_gate, otel]
+  turn_off_message_logging: true
