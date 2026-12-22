@@ -1,0 +1,370 @@
+"""Real pieces for the tests: docket, the mock tool server, PostgreSQL, policy-service.
+
+Only platform-api is stood in for (JWKS, run state, one event endpoint).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import jwt
+import psycopg
+import uvicorn
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, ed25519
+from docket.grants import issue_grant
+from docket.signers import Ed25519Signer
+from jwt.algorithms import ECAlgorithm
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse, Response
+from starlette.routing import Route
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS_DIR = ROOT.parent / "agent-catalog" / "tools"
+ADMIN_DB = os.environ.get("TEST_DATABASE_URL", "postgresql://postgres:dev@127.0.0.1:55432/postgres")
+TENANT = "kartlar"
+SERVICE_TOKEN = "test-only-service-token"
+PUBLISHER_KEY = "test-only-docket-publisher"
+RUNTIME_KEY = "test-only-docket-runtime"
+SCOPES = ["cards:read", "cards:write", "kb:read", "web:read"]
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("0.0.0.0", 0))
+        return int(sock.getsockname()[1])
+
+
+def wait_http(url: str, seconds: float = 40) -> None:
+    end = time.monotonic() + seconds
+    while True:
+        try:
+            httpx.get(url, timeout=1)
+            return
+        except httpx.TransportError:
+            if time.monotonic() > end:
+                raise
+            time.sleep(0.05)
+
+
+class Served:
+    """An ASGI app on its own thread. Containers reach it, so it listens on every interface."""
+
+    def __init__(self, app: Any, port: int | None = None) -> None:
+        self.port = port or free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.server = uvicorn.Server(
+            uvicorn.Config(app, host="0.0.0.0", port=self.port, log_level="critical")
+        )
+        self.thread = threading.Thread(target=self.server.run, daemon=True)
+        self.thread.start()
+        while not self.server.started:
+            if not self.thread.is_alive():
+                raise RuntimeError("server did not start")
+            time.sleep(0.02)
+
+    def stop(self) -> None:
+        self.server.should_exit = True
+        self.server.force_exit = True
+        self.thread.join(timeout=10)
+
+
+class Platform:
+    def __init__(self) -> None:
+        self.keys: list[tuple[str, ec.EllipticCurvePrivateKey]] = []
+        self.rotate()
+        self.finished: set[str] = set()
+        self.active_calls: dict[str, int] = {}
+        self.events: list[dict[str, str]] = []
+        self.down = False
+        self.app = Starlette(
+            routes=[
+                Route("/.well-known/jwks.json", self._jwks),
+                Route("/v1/runs/{run_id}/active", self._active),
+                Route("/v1/runs/{run_id}/events", self._events, methods=["POST"]),
+            ]
+        )
+
+    def rotate(self) -> None:
+        self.keys.insert(0, (uuid.uuid4().hex, ec.generate_private_key(ec.SECP256R1())))
+
+    async def _jwks(self, request: Request) -> Response:
+        keys = [
+            json.loads(ECAlgorithm.to_jwk(key.public_key())) | {"kid": kid, "alg": "ES256"}
+            for kid, key in self.keys
+        ]
+        return JSONResponse({"keys": keys})
+
+    async def _active(self, request: Request) -> Response:
+        if self.down:
+            return Response(status_code=500)
+        if request.headers.get("authorization") != f"Bearer {SERVICE_TOKEN}":
+            return Response(status_code=401)
+        run_id = request.path_params["run_id"]
+        self.active_calls[run_id] = self.active_calls.get(run_id, 0) + 1
+        return JSONResponse({"active": run_id not in self.finished})
+
+    async def _events(self, request: Request) -> Response:
+        self.events.append(dict(request.headers))
+        return JSONResponse({"last_seq": 1})
+
+    def claims(self, agent: str = "statement-summary", **over: Any) -> dict[str, Any]:
+        now = int(time.time())
+        return {
+            "iss": "platform-api",
+            "aud": ["agent-gateway", "platform-api"],
+            "sub": "sub_test",
+            "subject_type": "customer",
+            "tenant": TENANT,
+            "agent": agent,
+            "version": "1.0.0",
+            "env": "pilot",
+            "run_id": "run_" + uuid.uuid4().hex,
+            "chain": [agent],
+            "pilot_group": None,
+            "iat": now,
+            "exp": now + 600,
+            "jti": uuid.uuid4().hex,
+        } | over
+
+    def token(self, claims: dict[str, Any], *, key: Any = None, kid: str | None = None) -> str:
+        return jwt.encode(
+            claims,
+            key or self.keys[0][1],
+            algorithm="ES256",
+            headers={"kid": kid or self.keys[0][0]},
+        )
+
+
+class Grants:
+    """Signs grants the way docket does, with its own Ed25519 key."""
+
+    def __init__(self, directory: Path) -> None:
+        private = ed25519.Ed25519PrivateKey.generate()
+        pem = private.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+        (directory / "grant.pem").write_bytes(pem)
+        self.keys_dir = directory / "grant-keys"
+        self.keys_dir.mkdir()
+        (self.keys_dir / "default.pub").write_bytes(
+            private.public_key().public_bytes(
+                serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+            )
+        )
+        self.signer = Ed25519Signer(private_key_path=directory / "grant.pem")
+
+    def issue(self, claims: dict[str, Any], *, tools: list[str], **over: Any) -> str:
+        fields: dict[str, Any] = {
+            "agent": claims["agent"],
+            "tenant": claims["tenant"],
+            "version": claims["version"],
+            "env": claims["env"],
+            "scopes": SCOPES,
+            "audience": tools,
+            "expires_at": datetime.now(UTC) + timedelta(minutes=5),
+        } | over
+        return str(issue_grant(signer=self.signer, **fields)["token"])
+
+
+def create_database(name: str) -> str:
+    with psycopg.connect(ADMIN_DB, autocommit=True) as db:
+        db.execute(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+        db.execute(f'CREATE DATABASE "{name}"')
+    return ADMIN_DB.rsplit("/", 1)[0] + "/" + name
+
+
+class Docket:
+    """The real registry, on PostgreSQL."""
+
+    def __init__(self, directory: Path) -> None:
+        self.port = free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        keys = {
+            PUBLISHER_KEY: {
+                "actor": "security",
+                "roles": ["publisher", "security"],
+                "tenants": [TENANT],
+            },
+            RUNTIME_KEY: {"actor": "gateway", "roles": ["runtime"], "tenants": [TENANT]},
+        }
+        env = os.environ | {
+            "DATABASE_URL": create_database("agent_gateway"),
+            "REGISTRY_ENV_FILE": "",
+            "REGISTRY_API_KEYS": json.dumps(keys),
+            "REGISTRY_SIGNING_KEY": "test-only-manifest-signing-key-012345",
+        }
+        subprocess.run(
+            [sys.executable, "-m", "agent_registry.cli", "init-db"],
+            env=env, check=True, capture_output=True, cwd=directory,
+        )  # fmt: skip
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "uvicorn", "agent_registry.api:app",
+             "--host", "0.0.0.0", "--port", str(self.port)],
+            env=env, cwd=directory, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        wait_http(self.url + "/healthz")
+        self.client = httpx.Client(
+            base_url=self.url, headers={"Authorization": f"Bearer {PUBLISHER_KEY}"}
+        )
+
+    def register(self, agent: str) -> None:
+        self.client.post(
+            "/v1/agents",
+            json={
+                "name": agent,
+                "tenant": TENANT,
+                "owner_team": "cards",
+                "purpose": "a test agent",
+            },
+        ).raise_for_status()
+
+    def freeze(self, agent: str) -> None:
+        self.client.post(
+            f"/v1/agents/{TENANT}/{agent}:freeze", json={"reason": "test freeze"}
+        ).raise_for_status()
+
+    def stop(self) -> None:
+        self.client.close()
+        self.process.terminate()
+        self.process.wait(timeout=10)
+
+
+class Collector:
+    """Receives OTLP/HTTP traces and keeps the spans."""
+
+    def __init__(self) -> None:
+        self.spans: list[Any] = []
+        self.raw: list[bytes] = []
+        self.served = Served(
+            Starlette(routes=[Route("/v1/traces", self._traces, methods=["POST"])])
+        )
+
+    async def _traces(self, request: Request) -> Response:
+        body = await request.body()
+        self.raw.append(body)
+        export = ExportTraceServiceRequest.FromString(body)
+        for resource in export.resource_spans:
+            for scope in resource.scope_spans:
+                self.spans.extend(scope.spans)
+        return Response(media_type="application/x-protobuf")
+
+    def of_trace(self, trace_id: str) -> list[Any]:
+        return [s for s in self.spans if s.trace_id.hex() == trace_id]
+
+
+class PolicyService:
+    """`python -m policy_service`, as deployed, so that it can be killed."""
+
+    def __init__(self, env: dict[str, str]) -> None:
+        self.port, self.grpc_port = free_port(), free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        self.env = (
+            os.environ
+            | env
+            | {
+                "PYTHONPATH": str(ROOT / "policy-service"),
+                "POLICY_PORT": str(self.port),
+                "POLICY_GUARDRAIL_PORT": str(self.grpc_port),
+            }
+        )
+        self.process: subprocess.Popen[bytes] | None = None
+        self.start()
+
+    def start(self) -> None:
+        self.process = subprocess.Popen(
+            [sys.executable, "-m", "policy_service"],
+            env=self.env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )  # fmt: skip
+        wait_http(self.url + "/healthz")
+
+    def stop(self) -> None:
+        if self.process:
+            self.process.kill()
+            self.process.wait(timeout=10)
+            self.process = None
+
+
+def policy_env(directory: Path, platform_url: str, docket_url: str, grants: Grants) -> dict:
+    (directory / "service-token").write_text(SERVICE_TOKEN)
+    return {
+        "POLICY_PLATFORM_URL": platform_url,
+        "POLICY_PLATFORM_TOKEN_FILE": str(directory / "service-token"),
+        "POLICY_DOCKET_URL": docket_url,
+        "POLICY_DOCKET_API_KEY": RUNTIME_KEY,
+        "POLICY_GRANT_KEYS_DIR": str(grants.keys_dir),
+        "POLICY_TOOLS_DIR": str(TOOLS_DIR),
+    }
+
+
+AGENTGATEWAY_IMAGE = (
+    "cr.agentgateway.dev/agentgateway:v1.8.1"
+    "@sha256:d6298255637ec9712b02287d7eb097dc419dd2093b0946567714b51838b9b695"
+)
+HOST = "host.docker.internal"
+PYTHON_IMAGE = (
+    "python:3.12-slim@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14"
+)
+
+
+def host_ipv4() -> str:
+    """Docker Desktop also gives the host an IPv6 address that does not reach the test servers."""
+    return subprocess.run(
+        ["docker", "run", "--rm", "--add-host", f"{HOST}:host-gateway",
+         "--entrypoint", "getent", PYTHON_IMAGE, "ahostsv4", HOST],
+        check=True, capture_output=True, text=True,
+    ).stdout.split()[0]  # fmt: skip
+
+
+class Container:
+    """`docker run`, published on localhost only and removed afterwards."""
+
+    def __init__(self, image: str, port: int, *args: str, command: tuple[str, ...] = ()) -> None:
+        self.name = f"agent-gateway-test-{uuid.uuid4().hex[:8]}"
+        self.port = free_port()
+        self.url = f"http://127.0.0.1:{self.port}"
+        started = subprocess.run(
+            ["docker", "run", "-d", "--name", self.name, "-p", f"127.0.0.1:{self.port}:{port}",
+             "--add-host", f"{HOST}:{host_ipv4()}", *args, image, *command],
+            capture_output=True, text=True,
+        )  # fmt: skip
+        if started.returncode:
+            self.remove()
+            raise RuntimeError(started.stderr)
+
+    def logs(self) -> str:
+        done = subprocess.run(["docker", "logs", self.name], capture_output=True, text=True)
+        return done.stdout + done.stderr
+
+    def wait(self, url: str, seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while True:
+            try:
+                httpx.get(url, timeout=2)
+                return
+            except httpx.TransportError:
+                running = subprocess.run(
+                    ["docker", "inspect", "-f", "{{.State.Running}}", self.name],
+                    capture_output=True, text=True,
+                ).stdout.strip()  # fmt: skip
+                if running != "true" or time.monotonic() > end:
+                    raise RuntimeError(self.logs()[-3000:]) from None
+                time.sleep(0.2)
+
+    def remove(self) -> None:
+        subprocess.run(["docker", "rm", "-f", self.name], capture_output=True)
