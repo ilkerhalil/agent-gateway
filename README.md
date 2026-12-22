@@ -51,7 +51,7 @@ The gateway does not start when the JWKS cannot be read, and rereads it every 15
 
 `docker build --build-context sdk=../agent-registry-sdk -t llm llm`. Variables:
 `LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY`, `DATABASE_URL` (its own PostgreSQL database),
-`VLLM_API_BASE`, `VLLM_API_KEY`, `DOCKET_URL`, `DOCKET_API_KEY`, `OTEL_EXPORTER_OTLP_ENDPOINT`.
+`VLLM_MODEL`, `VLLM_API_BASE`, `VLLM_API_KEY`, `DOCKET_URL`, `DOCKET_API_KEY`, `OTEL_EXPORTER_OTLP_ENDPOINT`.
 Give it at least 1 GB. Teams: `LITELLM_URL=... python llm/sync_teams.py`.
 
 The runtime-controller makes one key per run and deletes it with the box:
