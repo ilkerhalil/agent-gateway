@@ -1,0 +1,11 @@
+# Latency baseline: the gateway as a plain MCP proxy.
+binds:
+- port: 8410
+  listeners:
+  - routes:
+    - backends:
+      - mcp:
+          statefulMode: stateless
+          targets:
+          - name: tools
+            mcp: {host: "${TOOLS_MCP_URL}"}

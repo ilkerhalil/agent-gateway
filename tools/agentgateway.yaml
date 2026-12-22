@@ -1,0 +1,130 @@
+# agentgateway v1.8.1. Every variable comes from the environment; see README.md.
+# The box reaches: /mcp (tools), /registry (docket), /platform (platform-api), /packages.
+frontendPolicies:
+  tracing:
+    host: ${OTLP_HOST}
+    protocol: http
+    randomSampling: true
+    clientSampling: true
+binds:
+- port: 8410
+  listeners:
+  - routes:
+    - name: tools
+      matches: [{path: {pathPrefix: /mcp}}]
+      policies:
+        jwtAuth: &runToken
+          mode: strict
+          issuer: platform-api
+          audiences: [agent-gateway]
+          jwks: {url: "${PLATFORM_URL}/.well-known/jwks.json"}
+          jwtValidationOptions: {requiredClaims: [exp, iss, aud, sub]}
+        # policy-service decides every tools/call; its status and error body reach the caller.
+        extAuthz:
+          conditional:
+          - condition: has(mcp.tool)
+            host: ${POLICY_HOST}
+            failureMode: {denyWithStatus: 503}
+            includeRequestHeaders: [x-agent-grant, traceparent]
+            protocol:
+              http:
+                path: '"/check"'
+                addRequestHeaders:
+                  ":method": '"POST"'
+                  content-type: '"application/json"'
+                  authorization: '"Bearer " + jwt.rawToken.unredacted()'
+                body: >-
+                  {"tool": mcp.tool.name,
+                   "arguments": has(mcp.tool.arguments) ? mcp.tool.arguments : {}}
+        localRateLimit:
+          conditional:
+          - condition: has(mcp.tool)
+            maxTokens: ${TOOL_CALLS_PER_MINUTE}
+            tokensPerFill: ${TOOL_CALLS_PER_MINUTE}
+            fillInterval: 60s
+            key: jwt.run_id + "/" + mcp.tool.name
+        timeout: {requestTimeout: 30s}
+        transformations:
+          request:
+            set: {x-run-id: jwt.run_id}
+            remove: [x-agent-grant]
+      backends:
+      - mcp:
+          statefulMode: stateless
+          targets:
+          - name: tools
+            mcp: {host: "${TOOLS_MCP_URL}"}
+            policies:
+              backendAuth:
+                key: {value: {file: "${TOOLS_KEY_FILE}"}}
+        policies:
+          mcpGuardrails:
+            processors:
+            # Only tools are offered; other ways of reading from a tool server are closed.
+            - kind: expression
+              methods: {"resources/*": request, "prompts/*": request, "completion/*": request}
+              reject: "only tools are available through this gateway"
+            - kind: remote
+              host: ${GUARDRAIL_HOST}
+              methods: {"tools/call": response}
+              metadata: {tool: mcp.tool.name}
+    - name: registry
+      matches: [{path: {pathPrefix: /registry}}]
+      policies:
+        jwtAuth: *runToken
+        # The box may read its own manifest and grant and the freeze list that agent-runner polls,
+        # and report its own run. Nothing else.
+        authorization:
+          rules:
+          - require: >-
+              request.method == "GET" &&
+              (request.path == "/registry/v1/revocations" || request.path ==
+              "/registry/v1/agents/" + jwt.tenant + "/" + jwt.agent + "/resolve") ||
+              request.method == "POST" && request.path ==
+              "/registry/v1/agents/" + jwt.tenant + "/" + jwt.agent + "/attest"
+        urlRewrite: {path: {prefix: /}}
+        timeout: {requestTimeout: 10s}
+        transformations:
+          request:
+            remove: [x-agent-grant]
+      backends:
+      - host: ${DOCKET_HOST}
+        policies:
+          backendAuth:
+            key: {value: {file: "${DOCKET_KEY_FILE}"}}
+    - name: platform
+      matches: [{path: {pathPrefix: /platform}}]
+      policies:
+        jwtAuth:
+          mode: strict
+          issuer: platform-api
+          audiences: [platform-api]
+          jwks: {url: "${PLATFORM_URL}/.well-known/jwks.json"}
+          jwtValidationOptions: {requiredClaims: [exp, iss, aud, sub]}
+          preserveToken: true
+        authorization:
+          rules:
+          - require: >-
+              request.path.matches("^/platform/v1/runs/" + jwt.run_id + "/(events|input|result)$")
+        urlRewrite: {path: {prefix: /}}
+        timeout: {requestTimeout: 30s}
+        transformations:
+          request:
+            remove: [x-agent-grant]
+      backends:
+      - host: ${PLATFORM_HOST}
+    - name: packages
+      matches: [{path: {pathPrefix: /packages}}]
+      policies:
+        jwtAuth: *runToken
+        authorization:
+          rules:
+          - require: >-
+              request.method == "GET" &&
+              request.path.matches("^/packages/[0-9a-f]{64}[.]tar[.]gz$")
+        timeout: {requestTimeout: 60s}
+        transformations:
+          request:
+            remove: [x-agent-grant]
+      backends:
+      - host: ${PACKAGES_HOST}
