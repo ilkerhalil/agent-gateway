@@ -1,0 +1,21 @@
+name: github.create_draft_pr
+description: Var olan bir daldan taslak pull request açar
+kind: write
+acts_as: service
+data_class: internal
+required_scopes: ['github:write']
+untrusted_output: false
+reversible: true
+response_fields: [number, url, draft, created]
+summary_template: '{owner}/{repo} deposunda {head} dalından {base} dalına taslak PR açılacak: {title}'
+input_schema:
+  type: object
+  additionalProperties: false
+  required: [owner, repo, head, base, title]
+  properties:
+    owner: {type: string, pattern: '^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$'}
+    repo: {type: string, pattern: '^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$'}
+    head: {type: string, pattern: '^[^\s:~^?*\[\\]{1,200}$'}
+    base: {type: string, pattern: '^[^\s:~^?*\[\\]{1,200}$'}
+    title: {type: string, minLength: 1, maxLength: 256}
+    body: {type: string}

@@ -1,0 +1,17 @@
+name: jira.add_comment
+description: Bir Jira kaydına yorum ekler
+kind: write
+acts_as: service
+data_class: internal
+required_scopes: ['jira:write']
+untrusted_output: false
+reversible: false
+response_fields: [key, comment_id, created]
+summary_template: '{key} kaydına yorum eklenecek: {body}'
+input_schema:
+  type: object
+  additionalProperties: false
+  required: [key, body]
+  properties:
+    key: {type: string, pattern: '^[A-Z][A-Z0-9_]{0,30}-[0-9]{1,9}$'}
+    body: {type: string, minLength: 1}

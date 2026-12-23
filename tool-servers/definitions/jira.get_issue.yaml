@@ -1,0 +1,14 @@
+name: jira.get_issue
+description: Bir Jira kaydını son yorumlarıyla getirir
+kind: read
+data_class: internal
+required_scopes: ['jira:read']
+untrusted_output: true
+reversible: true
+response_fields: [key, summary, status, issue_type, description, comments]
+input_schema:
+  type: object
+  additionalProperties: false
+  required: [key]
+  properties:
+    key: {type: string, pattern: '^[A-Z][A-Z0-9_]{0,30}-[0-9]{1,9}$'}

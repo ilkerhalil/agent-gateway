@@ -1,0 +1,17 @@
+name: github.get_pr
+description: Bir pull request'in özetini getirir
+kind: read
+data_class: internal
+required_scopes: ['github:read']
+untrusted_output: true
+reversible: true
+response_fields: [number, title, body, state, draft, merged, author, head, base, url, changed_files, additions,
+  deletions]
+input_schema:
+  type: object
+  additionalProperties: false
+  required: [owner, repo, number]
+  properties:
+    owner: {type: string, pattern: '^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$'}
+    repo: {type: string, pattern: '^(?!\.{1,2}$)[A-Za-z0-9_.-]{1,100}$'}
+    number: {type: integer, minimum: 1}
