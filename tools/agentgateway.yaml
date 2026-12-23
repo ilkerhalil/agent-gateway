@@ -1,5 +1,6 @@
 # agentgateway v1.8.1. Every variable comes from the environment; see README.md.
-# The box reaches: /mcp (tools), /registry (docket), /platform (platform-api), /packages.
+# The box reaches: /mcp (tools), /registry (docket), /platform (platform-api), /packages and
+# /content (content store) and /git (the code workspace's repository).
 frontendPolicies:
   tracing:
     host: ${OTLP_HOST}
@@ -13,12 +14,15 @@ binds:
     - name: tools
       matches: [{path: {pathPrefix: /mcp}}]
       policies:
-        jwtAuth: &runToken
+        jwtAuth:
           mode: strict
           issuer: platform-api
           audiences: [agent-gateway]
           jwks: {url: "${PLATFORM_URL}/.well-known/jwks.json"}
           jwtValidationOptions: {requiredClaims: [exp, iss, aud, sub]}
+          # For token exchange, whose subject is the run token. Every target below replaces the
+          # header with its own credential.
+          preserveToken: true
         # policy-service decides every tools/call; its status and error body reach the caller.
         extAuthz:
           conditional:
@@ -51,12 +55,26 @@ binds:
       backends:
       - mcp:
           statefulMode: stateless
+          # One list, the catalog's names: a call goes to the server that offers the name. A name
+          # two servers offer is dropped, and one server down closes the list (fail closed).
+          prefixMode: never
           targets:
           - name: tools
             mcp: {host: "${TOOLS_MCP_URL}"}
             policies:
               backendAuth:
                 key: {value: {file: "${TOOLS_KEY_FILE}"}}
+          # Jira and GitHub (tool-servers/), with a key of their own.
+          - name: devtools
+            mcp: {host: "${DEVTOOLS_MCP_URL}"}
+            policies:
+              backendAuth:
+                key: {value: {file: "${DEVTOOLS_KEY_FILE}"}}
+          - name: peer
+            mcp: {host: "${PEER_MCP_URL}"}
+            policies:
+              backendAuth:
+                key: {value: {file: "${PEER_KEY_FILE}"}}
         policies:
           mcpGuardrails:
             processors:
@@ -71,7 +89,12 @@ binds:
     - name: registry
       matches: [{path: {pathPrefix: /registry}}]
       policies:
-        jwtAuth: *runToken
+        jwtAuth: &runToken
+          mode: strict
+          issuer: platform-api
+          audiences: [agent-gateway]
+          jwks: {url: "${PLATFORM_URL}/.well-known/jwks.json"}
+          jwtValidationOptions: {requiredClaims: [exp, iss, aud, sub]}
         # The box may read its own manifest and grant and the freeze list that agent-runner polls,
         # and report its own run. Nothing else.
         authorization:
@@ -102,17 +125,82 @@ binds:
           jwks: {url: "${PLATFORM_URL}/.well-known/jwks.json"}
           jwtValidationOptions: {requiredClaims: [exp, iss, aud, sub]}
           preserveToken: true
+        # The box's own run only. :taint, approvals:use, approvals and /active stay closed.
         authorization:
           rules:
           - require: >-
-              request.path.matches("^/platform/v1/runs/" + jwt.run_id + "/(events|input|result)$")
+              request.path.matches("^/platform/v1/runs/" + jwt.run_id + "/(events|input|result)$") ||
+              request.method == "POST" &&
+              request.path == "/platform/v1/runs/" + jwt.run_id + ":suspend" ||
+              (request.method == "GET" || request.method == "PUT") && request.path.matches(
+              "^/platform/v1/runs/" + jwt.run_id +
+              "/checkpoints(/[A-Za-z0-9_-]+(/writes/[A-Za-z0-9_-]+)?)?$")
         urlRewrite: {path: {prefix: /}}
+        buffer: {request: {maxBytes: 6291456}}
         timeout: {requestTimeout: 30s}
         transformations:
           request:
             remove: [x-agent-grant]
       backends:
       - host: ${PLATFORM_HOST}
+    # The code workspace's clone, fetch and push (smart HTTP). policy-service sees the repository
+    # name, never the body. What may be pushed is the Git server's rule; see README.md.
+    - name: git
+      matches: [{path: {pathPrefix: /git}}]
+      policies:
+        jwtAuth: *runToken
+        authorization:
+          rules:
+          - require: >-
+              request.method == "GET" && request.path.matches(
+              "^/git/[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*[.]git/info/refs$") ||
+              request.method == "POST" && request.path.matches(
+              "^/git/[A-Za-z0-9_][A-Za-z0-9_.-]*/[A-Za-z0-9_][A-Za-z0-9_.-]*[.]git/git-(upload|receive)-pack$")
+        extAuthz:
+          host: ${POLICY_HOST}
+          failureMode: {denyWithStatus: 503}
+          includeRequestHeaders: [x-agent-grant, traceparent]
+          protocol:
+            http:
+              path: '"/check/git"'
+              addRequestHeaders:
+                ":method": '"POST"'
+                content-type: '"application/json"'
+                authorization: '"Bearer " + jwt.rawToken.unredacted()'
+              body: >-
+                {"repo": request.path.split("/")[2] + "/" + request.path.split("/")[3]}
+        urlRewrite: {path: {prefix: /}}
+        timeout: {requestTimeout: 300s}
+        transformations:
+          request:
+            set: {x-run-id: jwt.run_id}
+            remove: [x-agent-grant]
+      backends:
+      - host: ${GIT_HOST}
+        policies:
+          backendAuth:
+            key:
+              value: {file: "${GIT_KEY_FILE}"}
+              location: {header: {name: authorization, prefix: "Basic "}}
+    # Write only: the box records its own steps and reads nothing back.
+    - name: content
+      matches: [{path: {pathPrefix: /content}}]
+      policies:
+        jwtAuth: *runToken
+        authorization:
+          rules:
+          - require: >-
+              request.method == "PUT" && request.path.matches(
+              "^/content/v1/runs/" + jwt.run_id +
+              "/steps/[A-Za-z0-9._:-]{1,128}/(input|tools|output|arguments|result)$")
+        urlRewrite: {path: {prefix: /}}
+        buffer: {request: {maxBytes: 8388608}}
+        timeout: {requestTimeout: 30s}
+        transformations:
+          request:
+            remove: [x-agent-grant]
+      backends:
+      - host: ${CONTENT_HOST}
     - name: packages
       matches: [{path: {pathPrefix: /packages}}]
       policies:
@@ -128,3 +216,55 @@ binds:
             remove: [x-agent-grant]
       backends:
       - host: ${PACKAGES_HOST}
+# Lists tools and nothing else, for policy-service's schema check (POLICY_TOOL_LIST_URLS). It asks
+# for no token: only policy-service may reach this port, never a box.
+- port: 8411
+  listeners:
+  - routes:
+    - name: list-tools
+      matches: [{path: {pathPrefix: /tools}}]
+      backends:
+      - mcp:
+          statefulMode: stateless
+          prefixMode: never
+          targets:
+          - name: tools
+            mcp: {host: "${TOOLS_MCP_URL}"}
+            policies:
+              backendAuth:
+                key: {value: {file: "${TOOLS_KEY_FILE}"}}
+        policies:
+          mcpGuardrails: &listOnly
+            processors:
+            - kind: expression
+              methods: {"tools/call": request, "resources/*": request, "prompts/*": request,
+                        "completion/*": request}
+              reject: "this port only lists tools"
+    - name: list-devtools
+      matches: [{path: {pathPrefix: /devtools}}]
+      backends:
+      - mcp:
+          statefulMode: stateless
+          prefixMode: never
+          targets:
+          - name: devtools
+            mcp: {host: "${DEVTOOLS_MCP_URL}"}
+            policies:
+              backendAuth:
+                key: {value: {file: "${DEVTOOLS_KEY_FILE}"}}
+        policies:
+          mcpGuardrails: *listOnly
+    - name: list-peer
+      matches: [{path: {pathPrefix: /peer}}]
+      backends:
+      - mcp:
+          statefulMode: stateless
+          prefixMode: never
+          targets:
+          - name: peer
+            mcp: {host: "${PEER_MCP_URL}"}
+            policies:
+              backendAuth:
+                key: {value: {file: "${PEER_KEY_FILE}"}}
+        policies:
+          mcpGuardrails: *listOnly

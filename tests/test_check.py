@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 import uuid
 from collections.abc import Iterator
@@ -49,16 +50,23 @@ class Gate:
         return self.client.post("/check", json={"tool": tool} | body, headers=headers)
 
 
-def settings(tmp_path: Path, platform: Platform, docket_url: str, grants: Grants) -> Settings:
-    env = policy_env(tmp_path, platform.url, docket_url, grants)  # type: ignore[attr-defined]
+def settings(
+    tmp_path: Path, platform: Platform, docket_url: str, grants: Grants, opa_url: str
+) -> Settings:
+    url = platform.url  # type: ignore[attr-defined]
+    env = policy_env(tmp_path, url, docket_url, grants, opa_url)
     values = {k.removeprefix("POLICY_").lower(): v for k, v in env.items()}
+    values["tool_list_urls"] = json.loads(values["tool_list_urls"])
     return Settings(**values, host="127.0.0.1", guardrail_port=free_port())  # type: ignore[arg-type]
 
 
 @pytest.fixture
-def gate(tmp_path: Path, platform: Platform, docket: Docket, grants: Grants) -> Iterator[Gate]:
+def gate(
+    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants, rules: str
+) -> Iterator[Gate]:
     exporter = InMemorySpanExporter()
-    app = create_app(settings(tmp_path, platform, docket.url, grants), span_exporter=exporter)
+    config = settings(tmp_path, platform, docket.url, grants, rules)
+    app = create_app(config, span_exporter=exporter)
     with TestClient(app) as client:
         result = Gate(client, platform, grants)
         result.spans = exporter
@@ -73,7 +81,7 @@ def error(response: Any) -> dict[str, Any]:
 
 def test_allowed_call(gate: Gate) -> None:
     response = gate.check()
-    assert response.status_code == 200 and response.json() == {"decision": "allow"}
+    assert response.status_code == 200 and response.json() == {"decision": "allow"}, response.text
 
 
 @pytest.mark.parametrize(
@@ -149,7 +157,7 @@ def test_missing_scope_is_403(gate: Gate) -> None:
 
 def test_a_granted_write_still_needs_an_approval(gate: Gate) -> None:
     claims = gate.platform.claims()
-    grant = gate.grants.issue(claims, tools=[WRITE], scopes=["cards:write"])
+    grant = gate.grants.issue(claims, tools=[WRITE])
     response = gate.check(WRITE, claims, grant)
     assert response.status_code == 403
     assert (error(response)["code"], error(response)["rule"]) == ("approval_required", 2)
@@ -209,9 +217,9 @@ def test_unknown_run_state_is_503(gate: Gate, monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_unreadable_keys_are_503(
-    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants
+    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants, rules: str
 ) -> None:
-    config = settings(tmp_path, platform, docket.url, grants)
+    config = settings(tmp_path, platform, docket.url, grants, rules)
     config.platform_url = f"http://127.0.0.1:{free_port()}"
     with TestClient(create_app(config)) as client:
         response = Gate(client, platform, grants).check()
@@ -219,12 +227,12 @@ def test_unreadable_keys_are_503(
 
 
 def test_frozen_agent_is_423_after_the_cache_expires(
-    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants
+    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants, rules: str
 ) -> None:
-    agent = "frozen-" + uuid.uuid4().hex[:8]
-    docket.register(agent)
+    agent = "gate-frozen"
     cache = RevocationCache(base_url=docket.url, api_key=RUNTIME_KEY, ttl_seconds=0.3)
-    app = create_app(settings(tmp_path, platform, docket.url, grants), revocations=cache)
+    config = settings(tmp_path, platform, docket.url, grants, rules)
+    app = create_app(config, revocations=cache)
     with TestClient(app) as client:
         gate = Gate(client, platform, grants)
         claims = platform.claims(agent)
@@ -239,11 +247,12 @@ def test_frozen_agent_is_423_after_the_cache_expires(
 
 
 def test_freeze_state_never_read_is_503_for_every_call(
-    tmp_path: Path, platform: Platform, grants: Grants
+    tmp_path: Path, platform: Platform, grants: Grants, rules: str
 ) -> None:
     """A shared cache has no grace before its first read; concurrent first calls are all denied."""
     down = f"http://127.0.0.1:{free_port()}"
-    with TestClient(create_app(settings(tmp_path, platform, down, grants))) as client:
+    config = settings(tmp_path, platform, down, grants, rules)
+    with TestClient(create_app(config)) as client:
         gate = Gate(client, platform, grants)
 
         async def burst() -> list[int]:
@@ -288,3 +297,37 @@ def test_p95_latency(gate: Gate) -> None:
     p95 = sorted(times)[189] * 1000
     print(f"\n/check p50={sorted(times)[99] * 1000:.1f}ms p95={p95:.1f}ms")
     assert p95 < 100
+
+
+def test_git_door_needs_a_live_unfrozen_run_and_the_repository_scope(
+    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants, rules: str
+) -> None:
+    cache = RevocationCache(base_url=docket.url, api_key=RUNTIME_KEY, ttl_seconds=0.3)
+    config = settings(tmp_path, platform, docket.url, grants, rules)
+    with TestClient(create_app(config, revocations=cache)) as client:
+        claims = platform.claims("git-frozen")
+        docket.register("git-frozen")
+
+        def ask(repo: str, scope: str = "acme/widgets") -> Any:
+            grant = grants.issue(claims, tools=[READ], scopes=[f"repo:{scope}"])
+            headers = {"Authorization": f"Bearer {platform.token(claims)}", "x-agent-grant": grant}
+            return client.post("/check/git", json={"repo": repo}, headers=headers)
+
+        assert ask("acme/widgets.git").status_code == 200
+        assert ask("acme/widgets").status_code == 400
+        # Exactly one ".git" suffix is cut: the name decided about is the one Git opens.
+        assert ask("org/site.github.io.git", "org/site.github.io").status_code == 200
+        assert ask("org/site.github.io.git", "org/sitehub.io").status_code == 403
+        assert ask("o/a.gitb.git", "o/ab").status_code == 403
+        response = ask("acme/other.git")
+        assert response.status_code == 403 and error(response)["code"] == "missing_scope"
+        assert ask("../etc.git").status_code == 400
+        # A push cannot be told from a clone here, so a called agent gets neither.
+        claims["chain"] = ["another-agent", "git-frozen"]
+        response = ask("acme/widgets.git")
+        assert response.status_code == 403 and error(response)["code"] == "child_read_only"
+        claims["chain"] = ["git-frozen"]
+        docket.freeze("git-frozen")
+        time.sleep(0.4)
+        response = ask("acme/widgets.git")
+        assert response.status_code == 423 and error(response)["rule"] == 6

@@ -108,6 +108,7 @@ class Llm:
             "DATABASE_URL": database,
             "VLLM_API_BASE": self._inside(self.model.served) + "/v1",
             "VLLM_API_KEY": "test-only",
+            "VLLM_MODEL": "hosted_vllm/kurum-ici-llm-2026-09",
             "DOCKET_URL": self._inside(self.switch.served),
             "DOCKET_API_KEY": RUNTIME_KEY,
             "OTEL_EXPORTER_OTLP_ENDPOINT": self._inside(self.collector.served),

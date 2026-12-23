@@ -1,11 +1,8 @@
-"""Who is calling: the run token, checked against platform-api's keys and run state."""
+"""Who is calling: the run token, checked against platform-api's keys."""
 
 import asyncio
-import time
-from pathlib import Path
 from typing import Any
 
-import httpx
 import jwt
 from platform_contracts import ContractError, validate
 
@@ -13,7 +10,6 @@ from .errors import Deny
 
 ISSUER = "platform-api"
 AUDIENCE = "agent-gateway"
-ACTIVE_TTL_SECONDS = 5.0
 
 
 class RunTokens:
@@ -43,41 +39,3 @@ class RunTokens:
         except (jwt.PyJWTError, ContractError) as exc:
             raise Deny(401, "invalid_run_token", "run token is not valid") from exc
         return claims
-
-
-class RunStates:
-    """`GET /v1/runs/{run_id}/active`, remembered for 5 seconds. Unknown is never "active"."""
-
-    def __init__(self, client: httpx.AsyncClient, token_file: Path) -> None:
-        self._client = client
-        self._token_file = token_file
-        self._seen: dict[str, tuple[float, bool]] = {}
-
-    async def require_active(self, run_id: str) -> None:
-        now = time.monotonic()
-        cached = self._seen.get(run_id)
-        if cached and now - cached[0] < ACTIVE_TTL_SECONDS:
-            active = cached[1]
-        else:
-            active = await self._ask(run_id)
-            if len(self._seen) >= 10_000:
-                self._seen = {
-                    k: v for k, v in self._seen.items() if now - v[0] < ACTIVE_TTL_SECONDS
-                }
-            self._seen[run_id] = (now, active)
-        if not active:
-            raise Deny(401, "run_finished", "the token belongs to a finished run")
-
-    async def _ask(self, run_id: str) -> bool:
-        try:
-            token = self._token_file.read_text(encoding="utf-8").strip()
-            response = await self._client.get(
-                f"/v1/runs/{run_id}/active", headers={"Authorization": f"Bearer {token}"}
-            )
-            if response.status_code == 404:
-                return False
-            response.raise_for_status()
-            active = response.json()["active"]
-        except (OSError, httpx.HTTPError, ValueError, KeyError, TypeError) as exc:
-            raise Deny(503, "run_state_unknown", "run state cannot be read") from exc
-        return active is True

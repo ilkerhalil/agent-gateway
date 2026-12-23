@@ -2,7 +2,8 @@
 model_list:
   - model_name: kurum-ici-llm@2026-09
     litellm_params:
-      model: hosted_vllm/kurum-ici-llm-2026-09
+      # hosted_vllm/<name> for vLLM, openai/<name> behind another LiteLLM.
+      model: os.environ/VLLM_MODEL
       api_base: os.environ/VLLM_API_BASE
       api_key: os.environ/VLLM_API_KEY
       # Both prices, always: a missing one counts as 0 and the budget stops working.

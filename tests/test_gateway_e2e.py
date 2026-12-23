@@ -6,20 +6,14 @@ import asyncio
 import json
 import time
 import uuid
-from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qsl
 
 import httpx
 import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
-from starlette.applications import Starlette
-from starlette.requests import Request
-from starlette.responses import JSONResponse, Response
-from starlette.routing import Route
 
 from gateway_stack import (
     ALLOWED,
@@ -37,25 +31,12 @@ from support import (
     HOST,
     PUBLISHER_KEY,
     TENANT,
-    Docket,
-    Grants,
-    Platform,
     PolicyService,
-    Served,
     free_port,
 )
 
 FIXTURES = Path(__file__).parent / "fixtures"
 WRITE = "card.create_installment"
-
-
-@pytest.fixture(scope="module")
-def stack(
-    tmp_path_factory: pytest.TempPathFactory, platform: Platform, docket: Docket, grants: Grants
-) -> Iterator[Stack]:
-    result = Stack(tmp_path_factory.mktemp("gateway"), platform, docket, grants)
-    yield result
-    result.stop()
 
 
 def denied(stack: Stack, response: httpx.Response, status: int, code: str | None = None) -> None:
@@ -172,8 +153,7 @@ def test_only_tools_are_offered(stack: Stack) -> None:
 
 
 def test_423_after_docket_freezes_the_agent(stack: Stack) -> None:
-    agent = "e2e-" + uuid.uuid4().hex[:8]
-    stack.docket.register(agent)
+    agent = "e2e-frozen"
     claims = stack.platform.claims(agent)
     assert stack.call(READ, claims=claims).status_code == 200
     stack.docket.freeze(agent)
@@ -253,31 +233,31 @@ def test_concurrent_allowed_and_denied_calls_do_not_mix(stack: Stack) -> None:
 
 
 def test_other_routes_reach_only_the_callers_own_address(stack: Stack) -> None:
-    claims = stack.platform.claims("claim-triage")
+    claims = stack.platform.claims("unreleased-agent")
     token = stack.platform.token(claims)
     auth = {"authorization": f"Bearer {token}"}
     url = stack.gateway.url
     stack.docket.client.get("/healthz")
 
-    own = f"{url}/registry/v1/agents/{TENANT}/claim-triage/resolve?env=pilot"
+    own = f"{url}/registry/v1/agents/{TENANT}/unreleased-agent/resolve?env=pilot"
     reached = httpx.get(own, headers=auth)
     # docket answered (no version is released): the gateway added a key it accepts.
     assert reached.status_code == 404 and "error" in reached.json(), reached.text
     assert PUBLISHER_KEY not in reached.text
     for method, path in (
         ("GET", f"/registry/v1/agents/{TENANT}/other-agent/resolve"),
-        ("GET", "/registry/v1/agents/other/claim-triage/resolve"),
-        ("POST", f"/registry/v1/agents/{TENANT}/claim-triage:freeze"),
+        ("GET", "/registry/v1/agents/other/unreleased-agent/resolve"),
+        ("POST", f"/registry/v1/agents/{TENANT}/unreleased-agent:freeze"),
         ("POST", f"/registry/v1/agents/{TENANT}/other-agent/attest"),
-        ("GET", f"/registry/v1/agents/{TENANT}/claim-triage/attest"),
+        ("GET", f"/registry/v1/agents/{TENANT}/unreleased-agent/attest"),
         ("GET", "/registry/v1/frozen"),
-        ("GET", f"/registry/v1/agents/{TENANT}/claim-triage/resolve/../../other-agent/resolve"),
+        ("GET", f"/registry/v1/agents/{TENANT}/unreleased-agent/resolve/../../other-agent/resolve"),
     ):
         assert httpx.request(method, url + path, headers=auth).status_code in (403, 404), path
     assert httpx.get(own).status_code == 401
     revocations = httpx.get(f"{url}/registry/v1/revocations?since=0", headers=auth)
     assert revocations.status_code == 200 and "changes" in revocations.json()
-    attest = f"{url}/registry/v1/agents/{TENANT}/claim-triage/attest"
+    attest = f"{url}/registry/v1/agents/{TENANT}/unreleased-agent/attest"
     # 422 is docket's own answer to an empty report: the gateway let it through.
     assert httpx.post(attest, headers=auth, json={}).status_code == 422
 
@@ -332,47 +312,6 @@ def test_allowed_call_is_one_trace_without_content(stack: Stack) -> None:
     token = headers["authorization"].split()[1]
     for secret in (CARD, TCKN, IBAN, token, headers["x-agent-grant"], TOOL_KEY):
         assert secret.encode() not in exported
-
-
-def test_the_gateway_can_exchange_the_token_for_the_tool_server(stack: Stack) -> None:
-    forms: list[dict[str, str]] = []
-
-    async def token(request: Request) -> Response:
-        forms.append(dict(parse_qsl((await request.body()).decode())))
-        return JSONResponse({"access_token": "test-only-user-token", "token_type": "Bearer",
-                             "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
-                             "expires_in": 60})  # fmt: skip
-
-    sts = Served(Starlette(routes=[Route("/token", token, methods=["POST"])]))
-    gateway = agentgateway(
-        stack.directory,
-        stack.env() | {"STS_HOST": f"{HOST}:{sts.port}"},
-        FIXTURES / "token-exchange.yaml",
-    )
-    try:
-        incoming = {
-            "accept": "application/json, text/event-stream",
-            "authorization": "Bearer test-only-incoming-token",
-            "x-case-id": "c1",
-        }
-        end = time.monotonic() + 40
-        while True:
-            response = httpx.post(
-                gateway.url + "/mcp", headers=incoming, timeout=20,
-                json={"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-                      "params": {"name": READ, "arguments": {}}},
-            )  # fmt: skip
-            if response.status_code == 200 and "result" in rpc_body(response):
-                break
-            assert time.monotonic() < end, response.text + gateway.logs()[-1500:]
-            time.sleep(0.2)
-        assert stack.upstream.seen[-1]["authorization"] == "Bearer test-only-user-token"
-        assert forms[-1]["grant_type"] == "urn:ietf:params:oauth:grant-type:token-exchange"
-        assert forms[-1]["subject_token"] == "test-only-incoming-token"
-        assert forms[-1]["audience"] == "card-tools"
-    finally:
-        gateway.remove()
-        sts.stop()
 
 
 def test_latency_with_and_without_the_gateway(stack: Stack) -> None:

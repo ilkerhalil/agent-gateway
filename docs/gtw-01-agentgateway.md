@@ -22,7 +22,7 @@ behind a plain HTTP `POST /check`, so the gateway can still be replaced.
 | Frozen agent | 423 after 4.3 to 4.8 s, `test_423_after_docket_freezes_the_agent` |
 | Registry unreachable | 503, `test_503_when_the_registry_is_unreachable` |
 | Masking in the response | pass, `test_tckn_iban_and_card_never_reach_the_agent` |
-| Token exchange | pass with a fake RFC 8693 endpoint, **not Keycloak**, `test_the_gateway_can_exchange_the_token_for_the_tool_server` |
+| Token exchange | pass with a fake RFC 8693 endpoint, **not Keycloak**, `tests/test_token_exchange.py` |
 
 ## Added latency
 

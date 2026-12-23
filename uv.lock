@@ -20,34 +20,32 @@ name = "agent-catalog"
 version = "0.2.0"
 source = { editable = "../agent-catalog" }
 dependencies = [
-    { name = "docket-evalkit" },
-    { name = "docket-runner" },
-    { name = "docket-sdk" },
     { name = "httpx" },
     { name = "jsonschema" },
-    { name = "mcp" },
     { name = "platform-contracts" },
     { name = "pyyaml" },
-    { name = "starlette" },
-    { name = "uvicorn" },
 ]
 
 [package.metadata]
 requires-dist = [
-    { name = "docket-evalkit", editable = "../evalkit" },
-    { name = "docket-runner", editable = "../agent-runner" },
-    { name = "docket-sdk", editable = "../agent-registry-sdk" },
+    { name = "cryptography", marker = "extra == 'pipeline'", specifier = ">=43" },
+    { name = "docket-evalkit", marker = "extra == 'pipeline'", editable = "../evalkit" },
+    { name = "docket-runner", marker = "extra == 'pipeline'", editable = "../agent-runner" },
+    { name = "docket-sdk", marker = "extra == 'pipeline'", editable = "../agent-registry-sdk" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "jsonschema", specifier = ">=4.21" },
-    { name = "mcp", specifier = ">=1.24,<2" },
-    { name = "platform-contracts", editable = "../platform-ops/contracts" },
+    { name = "mcp", marker = "extra == 'pipeline'", specifier = ">=1.24,<2" },
+    { name = "platform-contracts", directory = "../platform-ops/contracts" },
     { name = "pyyaml", specifier = ">=6" },
-    { name = "starlette", specifier = ">=0.40" },
-    { name = "uvicorn", specifier = ">=0.30" },
+    { name = "starlette", marker = "extra == 'pipeline'", specifier = ">=0.40" },
+    { name = "uvicorn", marker = "extra == 'pipeline'", specifier = ">=0.30" },
 ]
+provides-extras = ["pipeline"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "agent-catalog", extras = ["pipeline"], editable = "../agent-catalog" },
+    { name = "agent-runtime", extras = ["box"], editable = "../agent-runtime" },
     { name = "docket-server", editable = "../agent-registry" },
     { name = "langchain-core", specifier = ">=0.3" },
     { name = "langgraph", specifier = ">=0.6" },
@@ -64,10 +62,12 @@ version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "cryptography" },
+    { name = "docket-runner" },
     { name = "docket-sdk" },
     { name = "fastapi" },
     { name = "grpcio" },
     { name = "httpx" },
+    { name = "mcp" },
     { name = "opentelemetry-exporter-otlp-proto-http" },
     { name = "opentelemetry-sdk" },
     { name = "platform-contracts" },
@@ -83,7 +83,6 @@ dev = [
     { name = "agent-catalog" },
     { name = "docket-server" },
     { name = "grpcio-tools" },
-    { name = "mcp" },
     { name = "mypy" },
     { name = "opentelemetry-proto" },
     { name = "psycopg", extra = ["binary"] },
@@ -97,13 +96,15 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "cryptography", specifier = ">=42" },
+    { name = "docket-runner", editable = "../agent-runner" },
     { name = "docket-sdk", editable = "../agent-registry-sdk" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "grpcio", specifier = ">=1.70" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "mcp", specifier = ">=1.24,<2" },
     { name = "opentelemetry-exporter-otlp-proto-http", specifier = ">=1.30" },
     { name = "opentelemetry-sdk", specifier = ">=1.30" },
-    { name = "platform-contracts", editable = "../platform-ops/contracts" },
+    { name = "platform-contracts", directory = "../platform-ops/contracts" },
     { name = "protobuf", specifier = ">=5.29" },
     { name = "pydantic-settings", specifier = ">=2.6" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.15" },
@@ -116,7 +117,6 @@ dev = [
     { name = "agent-catalog", editable = "../agent-catalog" },
     { name = "docket-server", editable = "../agent-registry" },
     { name = "grpcio-tools", specifier = ">=1.70" },
-    { name = "mcp", specifier = ">=1.24,<2" },
     { name = "mypy", specifier = ">=1.13" },
     { name = "opentelemetry-proto", specifier = ">=1.30" },
     { name = "psycopg", extras = ["binary"], specifier = ">=3.2" },
@@ -544,31 +544,6 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/e3/73/6503028a2105194d139a463e6b9c5586ace65ba6fb8120852e444a1a1c15/cryptography-51.0.1-pp312-pypy312_pp80-manylinux_2_34_aarch64.whl", hash = "sha256:113c0b44fd338759c34f3abeb13e702f1eafba3208ab17657a837871ce6be955", size = 4841127, upload-time = "2026-12-04T04:10:33.062Z" },
     { url = "https://files.pythonhosted.org/packages/76/4c/828e5e5b73593ed694896aaaa5ee532883529090932f6e1704169b56da0b/cryptography-51.0.1-pp312-pypy312_pp80-manylinux_2_34_x86_64.whl", hash = "sha256:1f4ade0139eedcecb3777744c75b200b1886ca5d039f817030f5b6f49fdc40b8", size = 4878349, upload-time = "2026-12-04T04:10:34.726Z" },
     { url = "https://files.pythonhosted.org/packages/e5/b7/c528a77e13748c9cca7c23a270e5bd7400ef3697cf0951b768ffab254d3a/cryptography-51.0.1-pp312-pypy312_pp80-win_amd64.whl", hash = "sha256:8d0835ab911560fe3f05a7788962702100bdc7a0673448f9079fe1daf5218a80", size = 3930455, upload-time = "2026-12-04T04:10:36.457Z" },
-]
-
-[[package]]
-name = "docket-evalkit"
-version = "0.1.4"
-source = { editable = "../evalkit" }
-dependencies = [
-    { name = "docket-sdk" },
-    { name = "pyyaml" },
-]
-
-[package.metadata]
-requires-dist = [
-    { name = "docket-sdk", editable = "../agent-registry-sdk" },
-    { name = "pyyaml", specifier = ">=6.0" },
-]
-provides-extras = ["otel"]
-
-[package.metadata.requires-dev]
-dev = [
-    { name = "mypy", specifier = ">=1.13" },
-    { name = "pytest", specifier = ">=8.3" },
-    { name = "pytest-cov", specifier = ">=5.0" },
-    { name = "ruff", specifier = ">=0.7" },
-    { name = "types-pyyaml", specifier = ">=6.0" },
 ]
 
 [[package]]
@@ -1297,7 +1272,7 @@ wheels = [
 [[package]]
 name = "platform-contracts"
 version = "0.1.0"
-source = { editable = "../platform-ops/contracts" }
+source = { directory = "../platform-ops/contracts" }
 dependencies = [
     { name = "jsonschema" },
     { name = "pydantic" },

@@ -5,14 +5,16 @@ build-backend = "hatchling.build"
 [project]
 name = "agent-gateway"
 version = "0.2.0"
-description = "Policy service and gateway configuration: the only way out for an agent"
+description = "Policy service, tool servers and gateway configuration: the only way out for an agent"
 requires-python = ">=3.12"
 dependencies = [
     "cryptography>=42",
+    "docket-runner>=0.2",
     "docket-sdk>=0.3.0",
     "fastapi>=0.115",
     "grpcio>=1.70",
     "httpx>=0.27",
+    "mcp>=1.24,<2",
     "opentelemetry-exporter-otlp-proto-http>=1.30",
     "opentelemetry-sdk>=1.30",
     "platform-contracts",
@@ -28,7 +30,6 @@ dev = [
     "agent-catalog",
     "docket-server",
     "grpcio-tools>=1.70",
-    "mcp>=1.24,<2",
     "mypy>=1.13",
     "opentelemetry-proto>=1.30",
     "psycopg[binary]>=3.2",
@@ -40,7 +41,7 @@ dev = [
 ]
 
 [tool.uv.sources]
-platform-contracts = { path = "../platform-ops/contracts", editable = true }
+platform-contracts = { path = "../platform-ops/contracts" }
 docket-sdk = { path = "../agent-registry-sdk", editable = true }
 docket-server = { path = "../agent-registry", editable = true }
 docket-evalkit = { path = "../evalkit", editable = true }
@@ -48,17 +49,18 @@ docket-runner = { path = "../agent-runner", editable = true }
 agent-catalog = { path = "../agent-catalog", editable = true }
 
 [tool.hatch.build.targets.wheel]
-packages = ["policy-service/policy_service"]
+packages = ["policy-service/policy_service", "tool-servers/tool_servers"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["tests", "policy-service"]
+testpaths = ["tests", "tool-servers/tests"]
+# policy-bundler builds the test bundle; its uv sources clash with agent-catalog's.
+pythonpath = ["tests", "policy-service", "tool-servers", "../platform-ops/policy-bundler"]
 addopts = "-q"
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["policy-service", "tests"]
+src = ["policy-service", "tool-servers", "tests"]
 extend-exclude = ["*_pb2.py", "*_pb2.pyi", "*_pb2_grpc.py"]
 
 [tool.ruff.lint]
@@ -66,11 +68,11 @@ select = ["E", "F", "I", "UP", "B", "SIM"]
 
 [tool.mypy]
 strict = true
-mypy_path = "policy-service"
+mypy_path = "policy-service:tool-servers"
 plugins = ["pydantic.mypy"]
-packages = ["policy_service"]
+packages = ["policy_service", "tool_servers"]
 
 [[tool.mypy.overrides]]
-module = ["docket.*", "policy_service.ext_mcp_pb2", "policy_service.ext_mcp_pb2_grpc"]
+module = ["docket.*", "docket_runner.*", "policy_service.ext_mcp_pb2", "policy_service.ext_mcp_pb2_grpc"]
 follow_untyped_imports = true
 ignore_errors = true

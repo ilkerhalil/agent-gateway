@@ -1,0 +1,23 @@
+# OPA beside policy-service (openpolicyagent/opa:1.10.1
+# @sha256:4715d0574ca2f8c5ecd65b4e5b0833a53aea0f79c31e52a93972b104bbd614fd).
+# Start it on localhost only, with the bundle's public key:
+#   opa run --server --addr=127.0.0.1:8181 --config-file=/etc/opa/opa.yaml \
+#     --set-file=keys.policy-bundle.key=/etc/opa/bundle.pub
+# A bundle that is missing, unsigned or wrongly signed is not activated: before the first good one
+# every call is denied, after it the last good one stays.
+services:
+  store:
+    url: ${PACKAGE_STORE_URL}
+    response_header_timeout_seconds: 5
+keys:
+  policy-bundle:
+    algorithm: ES256
+bundles:
+  platform:
+    service: store
+    resource: policy/bundle.tar.gz
+    signing:
+      keyid: policy-bundle
+    polling:
+      min_delay_seconds: 5
+      max_delay_seconds: 10
