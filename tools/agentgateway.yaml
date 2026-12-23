@@ -186,7 +186,14 @@ binds:
     - name: content
       matches: [{path: {pathPrefix: /content}}]
       policies:
-        jwtAuth: *runToken
+        jwtAuth:
+          mode: strict
+          issuer: platform-api
+          audiences: [agent-gateway]
+          jwks: {url: "${PLATFORM_URL}/.well-known/jwks.json"}
+          jwtValidationOptions: {requiredClaims: [exp, iss, aud, sub]}
+          # The store checks the token itself; without this the gateway drops it.
+          preserveToken: true
         authorization:
           rules:
           - require: >-

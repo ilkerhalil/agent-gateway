@@ -140,6 +140,7 @@ def test_content_is_write_only_and_the_own_run_only(stack: Stack) -> None:
     sent = stack.content.seen[before:]
     assert sent[0][":path"] == f"/v1/runs/{claims['run_id']}/steps/s-1.a:b_c/input"
     assert all("x-agent-grant" not in h for h in sent)
+    assert all(h["authorization"] == auth["authorization"] for h in sent)
     for method, url in (
         ("GET", f"{own}/s1/input"),
         ("GET", own),
