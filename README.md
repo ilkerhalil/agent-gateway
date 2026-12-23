@@ -48,7 +48,9 @@ oauthTokenExchange:
 run and waits for its answer; the same question of the same run is the same child. platform-api
 decides who may call whom, how deep and with what budget. policy-service stores the caller's scopes
 before it allows the call. A called agent only reads (`child_read_only`) and holds a scope only if
-its own grant and the caller's `scope_ceiling` both do. It gets no Git repository: the gate cannot tell a push
+its own grant and the caller's `scope_ceiling` both do. docket's rule asks for every scope
+of the manifest, so a caller must hold all `data_scopes` of the agent it asks; with one missing the
+called agent reaches no tool. It gets no Git repository: the gate cannot tell a push
 from a clone.
 
 ## Git
