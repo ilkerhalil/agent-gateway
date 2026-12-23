@@ -3,7 +3,7 @@
 import os
 from typing import Any
 
-from docket.revocation import RevocationCache
+from docket.revocation import UNKNOWN_SCOPE, RevocationCache
 from docket.runtime import AgentFrozen
 from fastapi import HTTPException
 from litellm.integrations.custom_logger import CustomLogger
@@ -32,11 +32,11 @@ class FreezeGate(CustomLogger):  # type: ignore[misc]
         if not tenant or not agent:
             raise HTTPException(403, "model calls need a per-run key with tenant and agent")
         try:
-            frozen = await self.revocations.is_frozen_async(tenant, agent)
+            refused = await self.revocations.check_model_async(tenant, agent, data.get("model"))
         except AgentFrozen:
             raise HTTPException(503, "freeze state cannot be read") from None
-        if frozen:
-            raise HTTPException(423, "the agent is frozen")
+        if refused:
+            raise HTTPException(503 if refused == UNKNOWN_SCOPE else 423, refused)
         for name in CALLER_ROUTING:
             data.pop(name, None)
         return data

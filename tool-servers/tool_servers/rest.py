@@ -48,7 +48,12 @@ class Rest:
                 headers={"Authorization": self._authorization(), "Accept": "application/json"},
             )
         except (OSError, ValueError, httpx.HTTPError):
-            again = "; repeating the same call is safe" if method != "GET" else ""
+            again = ""
+            if method != "GET":
+                again = (
+                    "; the write may have happened, its outcome is unknown; "
+                    "repeating the same call is safe"
+                )
             # from None: the cause can quote the Authorization header.
             raise ToolError(f"{self.name} did not answer{again}") from None
         if not response.is_success and response.status_code not in accept_status:

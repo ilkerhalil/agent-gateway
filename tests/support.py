@@ -375,6 +375,11 @@ class Docket:
             f"/v1/agents/{TENANT}/{agent}:freeze", json={"reason": "test freeze"}
         ).raise_for_status()
 
+    def freeze_scope(self, agent: str, scope_type: str, scope_value: str | None = None) -> None:
+        body = {"tenant": TENANT, "name": agent, "reason": "test freeze"}
+        body |= {"scope_type": scope_type} | ({"scope_value": scope_value} if scope_value else {})
+        self.client.post("/v1/freezes", json=body).raise_for_status()
+
     def stop(self) -> None:
         self.client.close()
         self.process.terminate()

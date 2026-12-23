@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+import traceback
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -12,6 +13,8 @@ from typing import Any
 
 import httpx
 import pytest
+import yaml
+from docket_runner import HttpTransport, McpError, McpRefused, McpSession
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
@@ -30,10 +33,12 @@ from gateway_stack import (
 from support import (
     HOST,
     PUBLISHER_KEY,
+    ROOT,
     TENANT,
     PolicyService,
     free_port,
 )
+from tool_servers.mcp_http import MAX_SECONDS
 
 FIXTURES = Path(__file__).parent / "fixtures"
 WRITE = "card.create_installment"
@@ -212,14 +217,58 @@ def test_unfiltered_response_is_withheld_when_the_filter_is_down(stack: Stack) -
         gateway.remove()
 
 
-def test_calls_are_limited_per_run_and_tool(stack: Stack) -> None:
+def test_429_with_retry_after_over_the_limit_per_run_and_tool(stack: Stack) -> None:
     claims = stack.platform.claims()
-    answers = [rpc_body(stack.call(READ, claims=claims)) for _ in range(CALLS_PER_MINUTE + 1)]
-    # agentgateway answers a limited tools/call with an error result, not with HTTP 429.
-    limited = [a["result"].get("isError", False) for a in answers]
-    assert limited == [False] * CALLS_PER_MINUTE + [True]
-    assert "rate limit" in answers[-1]["result"]["content"][0]["text"]
-    assert not rpc_body(stack.call(READ))["result"].get("isError")
+    for _ in range(CALLS_PER_MINUTE):
+        assert stack.call(READ, claims=claims).status_code == 200
+    before = len(stack.received())
+    limited = stack.call(READ, claims=claims)
+    denied(stack, limited, 429, "rate_limited")
+    assert 0 < int(limited.headers["retry-after"]) <= 60
+    assert len(stack.received()) == before
+    assert stack.call(READ).status_code == 200
+
+
+def test_runner_and_official_client_take_the_429(stack: Stack) -> None:
+    claims = stack.platform.claims()
+    headers = stack.headers(claims, tools=[READ, "kb.search"])
+    session = McpSession(HttpTransport(stack.gateway.url + "/mcp", headers=headers))
+    session.initialize()
+    for _ in range(CALLS_PER_MINUTE):
+        session.call_tool(READ, {})
+    # Not a refusal of the run (403, 423, 503): the box treats it as a failed tool.
+    with pytest.raises(McpError, match="429") as caught:
+        session.call_tool(READ, {})
+    assert not isinstance(caught.value, McpRefused)
+    assert session.call_tool("kb.search", {"query": "iade"})
+
+    async def official() -> None:
+        async with (
+            httpx.AsyncClient(headers=headers, timeout=20) as http,
+            streamable_http_client(stack.gateway.url + "/mcp", http_client=http) as (r, w, _),
+            ClientSession(r, w) as client,
+        ):
+            await client.initialize()
+            await client.call_tool(READ, {})
+
+    # mcp 1.x ends its session on any HTTP error, as it does on 403, 423 and 503.
+    with pytest.raises(BaseException) as raised:
+        asyncio.run(official())
+    assert "429" in "".join(traceback.format_exception(raised.value))
+
+
+def test_the_tool_server_is_told_the_time_of_the_tool_and_the_box_cannot(stack: Stack) -> None:
+    before = len(stack.upstream.seen)
+    assert stack.call(READ, **{"x-tool-timeout": "299"}).status_code == 200
+    calls = [h for h in stack.upstream.seen[before:] if h[":path"] == "/mcp"]
+    assert calls and all(h["x-tool-timeout"] == "30" for h in calls)
+
+
+def test_the_gateway_waits_longer_than_any_tool_may_take() -> None:
+    config = yaml.safe_load((ROOT / "tools" / "agentgateway.yaml").read_text())
+    tools = next(r for r in config["binds"][0]["listeners"][0]["routes"] if r["name"] == "tools")
+    seconds = int(tools["policies"]["timeout"]["requestTimeout"].removesuffix("s"))
+    assert seconds > MAX_SECONDS
 
 
 def test_concurrent_allowed_and_denied_calls_do_not_mix(stack: Stack) -> None:

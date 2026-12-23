@@ -36,6 +36,10 @@ The same call again returns the earlier result with `created: false`.
 | `TOOLS_GITHUB_URL`, `TOOLS_GITHUB_TOKEN_FILE` | `https://api.github.com` or `https://<host>/api/v3` |
 | `TOOLS_TIMEOUT_SECONDS`, `TOOLS_HOST`, `TOOLS_PORT` | 10, `0.0.0.0`, 8421 |
 
+`TOOLS_TIMEOUT_SECONDS` is for one request to Jira or GitHub. The whole call also ends at the time
+of the tool (`x-tool-timeout`, from its catalog file; 30 without it, at most 300). A write ended
+that way has an unknown outcome and says so; nothing is sent again.
+
 Tokens are read from the files on every request. Give them only the rights the four tools need.
 
 Tests: `uv run pytest tool-servers/tests` (no Docker, no database, fake Jira and GitHub).

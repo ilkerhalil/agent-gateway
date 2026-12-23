@@ -289,6 +289,22 @@ def test_the_first_call_after_a_freeze_is_refused(llm: Llm) -> None:
     assert llm.model.calls == calls
 
 
+def test_only_the_frozen_model_is_closed(llm: Llm) -> None:
+    agent = "llm-" + uuid.uuid4().hex[:8]
+    llm.docket.register(agent)
+    key = llm.key(agent)
+    llm.docket.freeze_scope(agent, "model", "another-model")
+    llm.docket.freeze_scope(agent, "write")
+    time.sleep(5)  # the gate has read both by now
+    assert llm.chat(key).status_code == 200
+    llm.docket.freeze_scope(agent, "model", MODEL)
+    started = time.monotonic()
+    while (response := llm.chat(key)).status_code == 200:
+        assert time.monotonic() - started < 10
+        time.sleep(0.25)
+    assert response.status_code == 423 and "model is frozen" in response.text
+
+
 def test_model_call_is_under_the_callers_trace_without_content(llm: Llm) -> None:
     key = llm.key()
     end = time.monotonic() + 60

@@ -79,8 +79,35 @@ then the rules.
 Every response is cut down to the tool's `response_fields`, masked and truncated; what cannot be
 filtered is withheld.
 
-Not an HTTP status: a rate limited call returns a tool result with `isError`, and resources and
-prompts are refused with a JSON-RPC error.
+Not an HTTP status: resources and prompts are refused with a JSON-RPC error.
+
+### Calls per minute
+
+More than `POLICY_TOOL_CALLS_PER_MINUTE` calls of one tool by one run is 429 `rate_limited` with
+`Retry-After`, before any other rule, so no approval is spent. Refused calls count too. Tool names
+without a definition share one count. The count is in memory, per policy-service replica.
+policy-service counts because agentgateway v1.8.1 turns its own MCP limit into HTTP 200 with an
+`isError` result. `McpSession` raises `McpError` for the 429 (the box: a failed tool, the run goes
+on), and `SdkTransport` (`mcp` 2.x) keeps its session. The official `mcp` client 1.x ends its
+session on it, as on 403, 423 and 503.
+
+A freeze can also cover one tool or the writes of an agent. The code tells them apart:
+`agent_frozen` ends the run, `tool_frozen` and `writes_frozen` close only that call. A write freeze
+closes the Git door too, clones included, because the two look alike there.
+
+### Time per tool
+
+A tool may take the `timeout_seconds` of its catalog file: 30 when it names none, at most 300 (a
+larger value stops policy-service at start). agentgateway cannot time out by tool (its `timeout`
+is per route and chosen before the body is read), so `/check` answers with `x-tool-timeout`, the
+gateway copies it onto the call (over anything the box sent), and **the tool server must enforce
+it**. `tool-servers/` does. A server behind `TOOLS_MCP_URL` has to do the same; if it does not,
+only the gateway's 310 s stop its call (HTTP 504, a text body).
+
+A tool that ran out of time answers an `isError` result saying so. For a write it says that the
+outcome is unknown: the gateway and the tool servers never send a call again, and nothing may
+report it as not done. A caller that gives up before the tool does learns nothing of this, so its
+own timeout must be above 310 s.
 
 ### policy-service settings
 
@@ -95,6 +122,7 @@ prompts are refused with a JSON-RPC error.
 | `POLICY_SCHEMA_INTERVAL`, `POLICY_SCHEMA_MAX_AGE` | 30 and 120 seconds |
 | `POLICY_OPA_URL` | `http://127.0.0.1:8181` |
 | `POLICY_TOKEN_EXCHANGE` | `true` once the gateway exchanges tokens, see above |
+| `POLICY_TOOL_CALLS_PER_MINUTE` | 60, per run and tool |
 | `POLICY_HOST`, `POLICY_PORT`, `POLICY_GUARDRAIL_PORT` | `0.0.0.0`, 8402, 9402 |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP, optional |
 
@@ -102,8 +130,8 @@ prompts are refused with a JSON-RPC error.
 
 `PLATFORM_URL`, `PLATFORM_HOST`, `POLICY_HOST`, `GUARDRAIL_HOST`, `TOOLS_MCP_URL`,
 `TOOLS_KEY_FILE`, `DEVTOOLS_MCP_URL`, `DEVTOOLS_KEY_FILE`, `PEER_MCP_URL`, `PEER_KEY_FILE`, `CONTENT_HOST`, `GIT_HOST`,
-`GIT_KEY_FILE`, `DOCKET_HOST`, `DOCKET_KEY_FILE`, `PACKAGES_HOST`, `OTLP_HOST` (OTLP/HTTP),
-`TOOL_CALLS_PER_MINUTE` (per run and tool). Also set `SESSION_KEY`. Hosts are `host:port`.
+`GIT_KEY_FILE`, `DOCKET_HOST`, `DOCKET_KEY_FILE`, `PACKAGES_HOST`, `OTLP_HOST` (OTLP/HTTP). Also
+set `SESSION_KEY`. Hosts are `host:port`.
 The gateway does not start when the JWKS cannot be read, and rereads it every 15 minutes or as
 `Cache-Control: max-age` says.
 
@@ -136,7 +164,7 @@ POST /key/generate
 ```
 
 `tenant` and `agent` in the key metadata are required: the freeze hook reads them there and nowhere
-else (423 frozen, 503 unknown). Its error bodies have LiteLLM's shape, not the platform's.
+else (423 frozen, agent or model; 503 unknown). Its error bodies have LiteLLM's shape, not the platform's.
 
 ## Develop
 

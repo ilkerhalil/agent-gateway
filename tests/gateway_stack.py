@@ -172,6 +172,7 @@ class Stack:
         listing = f"http://127.0.0.1:{self.list_port}"
         self.policy = PolicyService(
             policy_env(directory, platform.url, docket.url, grants, opa_url)  # type: ignore[attr-defined]
+            | {"POLICY_TOOL_CALLS_PER_MINUTE": str(CALLS_PER_MINUTE)}
             | {"POLICY_TOOL_LIST_URLS": json.dumps(
                 [f"{listing}/{name}" for name in ("tools", "devtools", "peer")])}
             | {"OTEL_EXPORTER_OTLP_ENDPOINT": self.collector.served.url,
@@ -183,8 +184,8 @@ class Stack:
     def warm_up(self, gateway: Container) -> None:
         """The first calls are denied until the gateway has resolved its backends."""
         end = time.monotonic() + 40
-        while self.call(READ, gateway=gateway).status_code != 200:
-            assert time.monotonic() < end, gateway.logs()[-2000:]
+        while (response := self.call(READ, gateway=gateway)).status_code != 200:
+            assert time.monotonic() < end, response.text + gateway.logs()[-2000:]
             time.sleep(0.2)
 
     def env(self) -> dict[str, str]:
@@ -209,7 +210,6 @@ class Stack:
             "DOCKET_HOST": at(self.docket.url),
             "DOCKET_KEY_FILE": "/etc/gateway/docket.key",
             "PACKAGES_HOST": at(self.package_store.url),
-            "TOOL_CALLS_PER_MINUTE": str(CALLS_PER_MINUTE),
         }
 
     def start_gateway(self, **over: str) -> Container:

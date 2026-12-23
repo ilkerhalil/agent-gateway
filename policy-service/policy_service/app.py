@@ -18,10 +18,14 @@ from .config import Settings
 from .decide import Policy, grant_verifier
 from .errors import Deny
 from .guardrail import serve
+from .limits import CallLimit
 from .opa import Opa
 from .runs import Runs
 from .schemas import Schemas
 from .trace import record_decision, tracer_provider
+
+# For a tool whose definition names no timeout_seconds; the contract caps what it may name.
+TOOL_TIMEOUT_SECONDS = 30
 
 
 class CheckIn(BaseModel):
@@ -71,6 +75,7 @@ def create_app(
         settings.token_exchange,
         schemas,
     )
+    limit = CallLimit(settings.tool_calls_per_minute)
     provider = tracer_provider(span_exporter)
     tracer = provider.get_tracer("policy-service")
 
@@ -116,7 +121,7 @@ def create_app(
                     decision="approval_required" if deny.code == "approval_required" else "deny",
                     rule=deny.rule,
                 )  # fmt: skip
-            return JSONResponse(deny.body(run_id), status_code=deny.status)
+            return JSONResponse(deny.body(run_id), status_code=deny.status, headers=deny.headers)
         record_decision(
             tracer, request.headers, run_id=run_id, tool=tool, decision="allow", rule=None
         )
@@ -130,12 +135,23 @@ def create_app(
         x_agent_grant: Annotated[str | None, Header()] = None,
     ) -> JSONResponse:
         arguments = body.arguments or {}
-        return await decide(
-            request,
-            authorization,
-            body.tool,
-            lambda claims: policy.check(claims, x_agent_grant, body.tool, arguments),
-        )
+
+        async def limited(claims: dict[str, Any]) -> None:
+            # First, so a call over the limit spends no approval. Names without a definition
+            # share one count: a box cannot grow the memory with them.
+            wait = limit.take(claims["run_id"], body.tool if body.tool in tools else "")
+            if wait:
+                message = f"too many calls of this tool in a minute; retry after {wait}s"
+                raise Deny(429, "rate_limited", message, headers={"retry-after": str(wait)})
+            await policy.check(claims, x_agent_grant, body.tool, arguments)
+
+        response = await decide(request, authorization, body.tool, limited)
+        if response.status_code == 200:
+            # The gateway copies it onto the call, over anything the box sent; the tool server
+            # enforces it (README.md).
+            seconds = tools[body.tool].timeout_seconds or TOOL_TIMEOUT_SECONDS
+            response.headers["x-tool-timeout"] = str(seconds)
+        return response
 
     @app.post("/check/git")
     async def check_git(

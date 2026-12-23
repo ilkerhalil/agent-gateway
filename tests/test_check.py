@@ -19,8 +19,9 @@ from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanE
 from platform_contracts import validate, validate_span
 
 from policy_service.app import create_app
+from policy_service.catalog import load_tools
 from policy_service.config import Settings
-from support import RUNTIME_KEY, Docket, Grants, Platform, free_port, policy_env
+from support import RUNTIME_KEY, TOOLS_DIR, Docket, Grants, Platform, free_port, policy_env
 
 READ = "card.get_statement"
 WRITE = "card.create_installment"
@@ -57,6 +58,7 @@ def settings(
     env = policy_env(tmp_path, url, docket_url, grants, opa_url)
     values = {k.removeprefix("POLICY_").lower(): v for k, v in env.items()}
     values["tool_list_urls"] = json.loads(values["tool_list_urls"])
+    values["tool_calls_per_minute"] = 1000  # test_p95_latency asks 200 times for one run
     return Settings(**values, host="127.0.0.1", guardrail_port=free_port())  # type: ignore[arg-type]
 
 
@@ -246,6 +248,27 @@ def test_frozen_agent_is_423_after_the_cache_expires(
         assert gate.check(WRITE, claims).status_code == 423
 
 
+def test_one_tool_or_the_writes_are_closed_and_the_rest_goes_on(
+    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants, rules: str
+) -> None:
+    agent = "gate-scoped"
+    cache = RevocationCache(base_url=docket.url, api_key=RUNTIME_KEY, ttl_seconds=0.3)
+    config = settings(tmp_path, platform, docket.url, grants, rules)
+    with TestClient(create_app(config, revocations=cache)) as client:
+        gate = Gate(client, platform, grants)
+        claims = platform.claims(agent)
+        docket.freeze_scope(agent, "write")
+        time.sleep(0.4)
+        response = gate.check(claims=claims)
+        assert response.status_code == 200, response.text
+        response = gate.check(WRITE, claims)
+        assert (response.status_code, error(response)["code"]) == (423, "writes_frozen")
+        docket.freeze_scope(agent, "tool", READ)
+        time.sleep(0.4)
+        response = gate.check(claims=claims)
+        assert (response.status_code, error(response)["code"]) == (423, "tool_frozen")
+
+
 def test_freeze_state_never_read_is_503_for_every_call(
     tmp_path: Path, platform: Platform, grants: Grants, rules: str
 ) -> None:
@@ -331,3 +354,54 @@ def test_git_door_needs_a_live_unfrozen_run_and_the_repository_scope(
         time.sleep(0.4)
         response = ask("acme/widgets.git")
         assert response.status_code == 423 and error(response)["rule"] == 6
+
+
+@pytest.mark.parametrize(("declared", "told"), [(None, "30"), (7, "7"), (300, "300")])
+def test_allowed_call_names_the_time_the_catalog_gives_the_tool(
+    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants, rules: str,
+    declared: int | None, told: str,
+) -> None:  # fmt: skip
+    directory = tmp_path / "tools"
+    directory.mkdir()
+    text = (TOOLS_DIR / f"{READ}.yaml").read_text()
+    extra = f"timeout_seconds: {declared}\n" if declared else ""
+    (directory / f"{READ}.yaml").write_text(extra + text)
+    config = settings(tmp_path, platform, docket.url, grants, rules)
+    with TestClient(create_app(config.model_copy(update={"tools_dir": directory}))) as client:
+        response = Gate(client, platform, grants).check()
+        assert response.status_code == 200, response.text
+        assert response.headers["x-tool-timeout"] == told
+
+
+def test_a_tool_cannot_ask_for_more_than_the_upper_bound(tmp_path: Path) -> None:
+    text = (TOOLS_DIR / f"{READ}.yaml").read_text()
+    (tmp_path / f"{READ}.yaml").write_text("timeout_seconds: 301\n" + text)
+    with pytest.raises(ValueError):
+        load_tools(tmp_path)
+
+
+def test_calls_over_the_limit_are_429_per_run_and_tool(
+    tmp_path: Path, platform: Platform, docket: Docket, grants: Grants, rules: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:  # fmt: skip
+    now = [1000.0]
+    monkeypatch.setattr("policy_service.limits.time.monotonic", lambda: now[0])
+    config = settings(tmp_path, platform, docket.url, grants, rules)
+    with TestClient(create_app(config.model_copy(update={"tool_calls_per_minute": 2}))) as client:
+        gate = Gate(client, platform, grants)
+        claims = platform.claims()
+        assert [gate.check(claims=claims).status_code for _ in range(2)] == [200, 200]
+        now[0] += 12.5
+        limited = gate.check(claims=claims)
+        assert limited.status_code == 429 and limited.headers["retry-after"] == "48"
+        assert error(limited)["code"] == "rate_limited"
+        assert error(limited)["run_id"] == claims["run_id"]
+        assert "x-tool-timeout" not in limited.headers
+        # Another tool and another run have their own count.
+        assert gate.check("kb.search", claims=claims).status_code == 403
+        assert gate.check().status_code == 200
+        # Names without a definition share one count, so they cannot fill the memory.
+        codes = [gate.check(f"made.up_{n}", claims=claims).status_code for n in range(3)]
+        assert codes == [403, 403, 429]
+        now[0] += 48
+        assert gate.check(claims=claims).status_code == 200

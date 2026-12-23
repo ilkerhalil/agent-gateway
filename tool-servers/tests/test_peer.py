@@ -1,6 +1,7 @@
 """agent.peer_call over real MCP, against a fake platform-api."""
 
 import asyncio
+import time
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -53,8 +54,11 @@ class Stack:
     def __init__(self, url: str, platform: Platform) -> None:
         self.url, self.platform = url, platform
 
-    async def _session(self, key: str, run_id: str | None, use: Any) -> Any:
+    async def _session(
+        self, key: str, run_id: str | None, use: Any, extra: dict[str, str] | None = None
+    ) -> Any:
         headers = {"authorization": f"Bearer {key}"} | ({"x-run-id": run_id} if run_id else {})
+        headers |= extra or {}
         async with (
             streamablehttp_client(self.url, headers=headers) as (read, write, _),
             ClientSession(read, write) as session,
@@ -62,8 +66,14 @@ class Stack:
             await session.initialize()
             return await use(session)
 
-    def call(self, args: dict[str, Any], run_id: str | None = "run_1", key: str = KEY) -> Any:
-        return asyncio.run(self._session(key, run_id, lambda s: s.call_tool(TOOL, args)))
+    def call(
+        self,
+        args: dict[str, Any],
+        run_id: str | None = "run_1",
+        key: str = KEY,
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        return asyncio.run(self._session(key, run_id, lambda s: s.call_tool(TOOL, args), headers))
 
     def tools(self) -> list[Any]:
         return asyncio.run(self._session(KEY, None, lambda s: s.list_tools())).tools
@@ -127,6 +137,15 @@ def test_a_child_that_fails_or_does_not_end_is_an_error(stack: Stack) -> None:
     assert "failed" in refused(stack.call(ASK))
     stack.platform.asks_until_done = 100
     assert "still working" in refused(stack.call(ASK | {"input": "uzun"}))
+
+
+def test_the_deadline_of_the_tool_ends_the_wait(stack: Stack) -> None:
+    stack.platform.asks_until_done = 1000
+    started = time.monotonic()
+    # wait_seconds is 2; the tool's own time is shorter.
+    text = refused(stack.call(ASK, headers={"x-tool-timeout": "1"}))
+    assert "still working" in text or "did not finish" in text, text
+    assert time.monotonic() - started < 1.8
 
 
 def test_platform_api_refusals_are_passed_on_by_code_only(stack: Stack) -> None:

@@ -48,7 +48,6 @@ def listing(
         "DEVTOOLS_KEY_FILE": "/etc/gateway/devtools.key",
         "DOCKET_KEY_FILE": "/etc/gateway/docket.key",
         "GIT_KEY_FILE": "/etc/gateway/git.key",
-        "TOOL_CALLS_PER_MINUTE": "60",
     } | dict.fromkeys(
         ["OTLP_HOST", "PLATFORM_HOST", "POLICY_HOST", "GUARDRAIL_HOST", "DOCKET_HOST",
          "PACKAGES_HOST", "CONTENT_HOST", "GIT_HOST"],

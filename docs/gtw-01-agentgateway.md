@@ -42,9 +42,11 @@ Measure again in the cluster before setting a target.
 
 ## Limits found
 
-- A rate limited `tools/call` is a tool result with `isError`, not HTTP 429.
-- The request timeout is per route (30 s), not per tool; the catalog's `timeout_seconds` is not
-  applied.
+- A `tools/call` over the gateway's own rate limit is a tool result with `isError`, HTTP 200
+  (`ProxyError::MCP(RateLimited)` in `proxy/mod.rs`), so the limit is policy-service's: its 429 and
+  `Retry-After` pass through `extAuthz`.
+- The request timeout is per route and chosen before the MCP body is read, not per tool. The tool
+  servers apply the catalog's `timeout_seconds`, which `/check` hands on (README.md).
 - The JWKS is reread every 15 minutes or as `Cache-Control: max-age` says (60 s at least). A new
   signing key must be published before it signs.
 - The first request to a backend after a start can be refused while it connects (fail closed).

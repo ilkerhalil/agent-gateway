@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     # True once agentgateway exchanges the run token for the person's (README.md). Until then a
     # write or egress with `acts_as: user` stays closed.
     token_exchange: bool = False
+    # Per run and tool; a call over it is 429 with Retry-After.
+    tool_calls_per_minute: int = Field(default=60, gt=0)
     # What the tool servers list, one URL each: agentgateway's port 8411 (schemas.py).
     tool_list_urls: list[str] = Field(min_length=1)
     schema_interval: float = Field(default=30, gt=0)  # seconds between two listings

@@ -1,5 +1,6 @@
 """The MCP server: four narrow tools, reachable only with the gateway's key."""
 
+import asyncio
 import hashlib
 import logging
 from collections.abc import Awaitable, Callable
@@ -13,7 +14,7 @@ from starlette.applications import Starlette
 from .config import Settings
 from .github import GitHub
 from .jira import Jira
-from .mcp_http import mcp_app
+from .mcp_http import mcp_app, tool_timeout
 from .rest import Rest, ToolError
 
 
@@ -93,16 +94,27 @@ def create_app(settings: Settings) -> Starlette:
         if name not in calls:
             raise ToolError("unknown tool")
         mark: list[str] = []
+        request = server.request_context.request
+        seconds = tool_timeout(request.headers if request else {})
         if name in WRITES:
-            request = server.request_context.request
             run_id = request.headers.get("x-run-id") if request else None
             if not run_id:
                 raise ToolError("a write needs the x-run-id of the gateway")
             mark = [call_mark(run_id, name, arguments)]
         try:
-            return await calls[name](*mark, **arguments)
+            async with asyncio.timeout(seconds):
+                return await calls[name](*mark, **arguments)
         except ToolError:
             raise
+        except TimeoutError:
+            message = f"{name} did not finish within {seconds:g}s"
+            if name in WRITES:
+                # Nothing here sends it again, and it must not be taken for not done.
+                message += (
+                    "; the write may have happened, its outcome is unknown: "
+                    "do not report it as not done"
+                )
+            raise ToolError(message) from None
         except Exception:
             # The library hands the exception text to the agent; it may hold anything.
             logger.exception("%s failed", name)

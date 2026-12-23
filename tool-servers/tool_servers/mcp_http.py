@@ -2,7 +2,7 @@
 
 import contextlib
 import hmac
-from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from pathlib import Path
 
 from mcp.server.lowlevel import Server
@@ -11,6 +11,18 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 from starlette.types import Receive, Scope, Send
+
+DEFAULT_SECONDS = 30.0
+MAX_SECONDS = 300.0
+
+
+def tool_timeout(headers: Mapping[str, str]) -> float:
+    """The time this call may take: the gateway's x-tool-timeout, from the tool's definition."""
+    try:
+        seconds = float(headers.get("x-tool-timeout", ""))
+    except ValueError:
+        return DEFAULT_SECONDS
+    return min(seconds, MAX_SECONDS) if seconds > 0 else DEFAULT_SECONDS
 
 
 def mcp_app(

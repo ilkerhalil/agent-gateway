@@ -10,10 +10,12 @@ class Deny(Exception):
         *,
         rule: int | None = None,
         details: dict[str, object] | None = None,
+        headers: dict[str, str] | None = None,
     ) -> None:
         super().__init__(message)
         self.status, self.code, self.message = status, code, message
         self.rule, self.details = rule, details
+        self.headers = headers
 
     def body(self, run_id: str | None) -> dict[str, object]:
         error: dict[str, object] = {

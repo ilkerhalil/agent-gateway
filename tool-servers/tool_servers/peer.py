@@ -19,7 +19,7 @@ from platform_contracts import TERMINAL, args_digest
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from starlette.applications import Starlette
 
-from .mcp_http import mcp_app
+from .mcp_http import mcp_app, tool_timeout
 from .rest import ToolError
 
 TOOL = "agent.peer_call"
@@ -42,7 +42,7 @@ class PeerSettings(BaseSettings):
     key_file: Path
     platform_url: str
     platform_token_file: Path  # OIDC token with role `service`, re-read on each request
-    wait_seconds: float = 240  # below the gateway's request timeout on /mcp
+    wait_seconds: float = 240  # the tool's own time (x-tool-timeout) cuts it shorter
     host: str = "0.0.0.0"
     port: int = 8422
 
@@ -54,14 +54,15 @@ class Peer:
             base_url=settings.platform_url.rstrip("/"), timeout=WAIT + 10
         )
 
-    async def call(self, run_id: str, agent: str, question: str) -> dict[str, Any]:
+    async def call(self, run_id: str, agent: str, question: str, seconds: float) -> dict[str, Any]:
         """The same run asking the same thing again gets the same child, not a second one."""
         body = {
             "agent": agent,
             "input": question,
             "call_key": args_digest(TOOL, {"agent": agent, "input": question}),
         }
-        end = time.monotonic() + self._settings.wait_seconds
+        # A second short of the tool's time, so the answer says to ask again.
+        end = time.monotonic() + max(0.0, min(self._settings.wait_seconds, seconds - 1))
         while True:
             asked = time.monotonic()
             run = await self._ask(run_id, body, max(0, min(WAIT, int(end - asked))))
@@ -112,7 +113,12 @@ def create_app(settings: PeerSettings) -> Starlette:
         run_id = request.headers.get("x-run-id") if request else None
         if name != TOOL or not run_id:
             raise ToolError("unknown tool, or no x-run-id of the gateway")
-        return await peer.call(run_id, arguments["agent"], arguments["input"])
+        seconds = tool_timeout(request.headers if request else {})
+        try:
+            async with asyncio.timeout(seconds):
+                return await peer.call(run_id, arguments["agent"], arguments["input"], seconds)
+        except TimeoutError:
+            raise ToolError(f"{TOOL} did not finish within {seconds:g}s") from None
 
     return mcp_app(server, settings.key_file, (peer.client.aclose,))
 

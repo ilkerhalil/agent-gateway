@@ -23,6 +23,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 
 from tool_servers.config import Settings
+from tool_servers.mcp_http import tool_timeout
 from tool_servers.server import create_app
 
 DEFINITIONS = Path(__file__).parents[1] / "definitions"
@@ -187,8 +188,11 @@ class Stack:
         self.app, self.url, self.jira, self.github = app, url, jira, github
         self.key_file = key_file
 
-    async def _session(self, run_id: str | None, use: Any) -> Any:
+    async def _session(
+        self, run_id: str | None, use: Any, extra: dict[str, str] | None = None
+    ) -> Any:
         headers = {"authorization": f"Bearer {KEY}"} | ({"x-run-id": run_id} if run_id else {})
+        headers |= extra or {}
         async with (
             streamablehttp_client(self.url, headers=headers) as (read, write, _),
             ClientSession(read, write) as session,
@@ -196,8 +200,14 @@ class Stack:
             await session.initialize()
             return await use(session)
 
-    def call(self, tool: str, args: dict[str, Any], run_id: str | None = "run_1") -> Any:
-        return asyncio.run(self._session(run_id, lambda s: s.call_tool(tool, args)))
+    def call(
+        self,
+        tool: str,
+        args: dict[str, Any],
+        run_id: str | None = "run_1",
+        headers: dict[str, str] | None = None,
+    ) -> Any:
+        return asyncio.run(self._session(run_id, lambda s: s.call_tool(tool, args), headers))
 
     def together(self, tool: str, args: dict[str, Any], count: int = 4) -> list[Any]:
         async def all_of_them() -> list[Any]:
@@ -325,8 +335,41 @@ def test_write_that_timed_out_after_arriving_is_not_repeated(
     upstream.lose_next_reply = True
     lost = stack.call(tool, args)
     assert lost.isError and "repeating the same call is safe" in lost.content[0].text
+    assert "outcome is unknown" in lost.content[0].text
     assert data(stack.call(tool, args))["created"] is False
     assert len(stack.jira.comments) + len(stack.github.pulls) == 1
+
+
+@pytest.mark.parametrize(
+    ("tool", "args"), [("jira.add_comment", COMMENT), ("github.create_draft_pr", PR)]
+)
+def test_write_over_its_deadline_has_an_unknown_outcome_and_is_sent_once(
+    stack: Stack, tool: str, args: dict[str, Any]
+) -> None:
+    upstream = stack.jira if tool.startswith("jira") else stack.github
+    upstream.lose_next_reply = True
+    # Shorter than the timeout of one upstream request.
+    late = stack.call(tool, args, headers={"x-tool-timeout": str(TIMEOUT / 2)})
+    text = late.content[0].text
+    assert late.isError and f"did not finish within {TIMEOUT / 2:g}s" in text, text
+    assert "outcome is unknown" in text and "safe" not in text
+    assert len(stack.jira.comments) + len(stack.github.pulls) == 1
+
+
+def test_read_over_its_deadline_is_an_error(stack: Stack) -> None:
+    stack.jira.slow_reads = TIMEOUT * 0.8
+    late = stack.call("jira.get_issue", {"key": "PAY-1"}, headers={"x-tool-timeout": "0.2"})
+    assert late.isError and "did not finish within 0.2s" in late.content[0].text
+    assert "outcome" not in late.content[0].text
+
+
+@pytest.mark.parametrize(
+    ("sent", "seconds"),
+    [(None, 30), ("", 30), ("soon", 30), ("0", 30), ("-1", 30), ("nan", 30), ("12", 12),
+     ("300", 300), ("301", 300), ("inf", 300)],
+)  # fmt: skip
+def test_deadline_has_a_default_and_an_upper_bound(sent: str | None, seconds: float) -> None:
+    assert tool_timeout({} if sent is None else {"x-tool-timeout": sent}) == seconds
 
 
 @pytest.mark.parametrize(

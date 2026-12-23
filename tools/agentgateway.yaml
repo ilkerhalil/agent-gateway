@@ -23,7 +23,8 @@ binds:
           # For token exchange, whose subject is the run token. Every target below replaces the
           # header with its own credential.
           preserveToken: true
-        # policy-service decides every tools/call; its status and error body reach the caller.
+        # policy-service decides every tools/call; its status, error body and Retry-After reach the
+        # caller, 429 included. It also names the time the tool may take (x-tool-timeout).
         extAuthz:
           conditional:
           - condition: has(mcp.tool)
@@ -40,14 +41,10 @@ binds:
                 body: >-
                   {"tool": mcp.tool.name,
                    "arguments": has(mcp.tool.arguments) ? mcp.tool.arguments : {}}
-        localRateLimit:
-          conditional:
-          - condition: has(mcp.tool)
-            maxTokens: ${TOOL_CALLS_PER_MINUTE}
-            tokensPerFill: ${TOOL_CALLS_PER_MINUTE}
-            fillInterval: 60s
-            key: jwt.run_id + "/" + mcp.tool.name
-        timeout: {requestTimeout: 30s}
+                includeResponseHeaders: [x-tool-timeout]
+        # The upper bound of every tool (300 s) and room for /check and the filter; this timeout
+        # cannot differ by tool, the tool servers cut each tool at its own time.
+        timeout: {requestTimeout: 310s}
         transformations:
           request:
             set: {x-run-id: jwt.run_id}

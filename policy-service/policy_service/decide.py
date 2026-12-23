@@ -7,7 +7,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 from docket.gateway import AsyncGateCheck
 from docket.grants import GrantError, verify_grant
-from docket.revocation import RevocationCache
+from docket.revocation import (
+    AGENT_FROZEN,
+    TOOL_FROZEN,
+    UNKNOWN_SCOPE,
+    WRITES_FROZEN,
+    RevocationCache,
+)
 from docket.runtime import AgentFrozen
 from docket.signers import Ed25519Signer
 from platform_contracts.models.tool import Tool
@@ -17,6 +23,13 @@ from .opa import Opa
 from .rules import apply_rules
 from .runs import Runs
 from .schemas import Schemas
+
+# Only the first ends the run: with one tool or the writes closed, the agent can go on.
+FREEZES = {
+    AGENT_FROZEN: "agent_frozen",
+    TOOL_FROZEN: "tool_frozen",
+    WRITES_FROZEN: "writes_frozen",
+}
 
 
 def grant_verifier(keys_dir: Path) -> Ed25519Signer:
@@ -77,12 +90,17 @@ class Policy:
         _, grant = self._grant(claims, grant_token)
         await self._runs.require_active(claims["run_id"], fresh=True)
         try:
-            frozen = await self._gate(claims["tenant"], claims["agent"]).is_frozen()
+            # No kind: the gate cannot tell a clone from a push, so a write freeze closes both.
+            frozen = await self._revocations.check_tool_async(
+                claims["tenant"], claims["agent"], "git"
+            )
         except AgentFrozen as exc:
             raise Deny(503, "freeze_state_unknown", "freeze state cannot be read") from exc
+        if frozen == UNKNOWN_SCOPE:
+            raise Deny(503, "freeze_state_unknown", frozen)
         if frozen:
-            raise Deny(423, "agent_frozen", "the agent is frozen", rule=6)
-        # The gate cannot tell a clone from a push, and a called agent may only read.
+            raise Deny(423, FREEZES[frozen], frozen, rule=6)
+        # A clone and a push look alike here too, and a called agent may only read.
         if len(claims["chain"]) > 1:
             raise Deny(403, "child_read_only", "an agent called by another one gets no repository")
         if f"repo:{repo}" not in (grant.get("scopes") or []):
@@ -105,10 +123,11 @@ class Policy:
         decision = await self._gate(claims["tenant"], claims["agent"]).check(
             tool,
             grant_token,
+            kind=definition.kind if definition else None,
             required_scopes=definition.required_scopes if definition else (),
         )
         if decision.status == 423:
-            raise Deny(423, "agent_frozen", "the agent is frozen", rule=6)
+            raise Deny(423, FREEZES[decision.reason], decision.reason, rule=6)
         if decision.status == 503:
             raise Deny(503, "freeze_state_unknown", "freeze state cannot be read")
         if not decision.allowed:

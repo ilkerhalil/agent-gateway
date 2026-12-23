@@ -38,7 +38,7 @@ def grants(tmp_path_factory: pytest.TempPathFactory) -> Grants:
 def rules(docket: Docket, tmp_path_factory: pytest.TempPathFactory) -> Iterator[str]:
     """URL of an OPA holding the bundle of the agents the gate tests use."""
     directory = tmp_path_factory.mktemp("rules")
-    agents = ("statement-summary", "claim-triage", "gate-frozen", "e2e-frozen")
+    agents = ("statement-summary", "claim-triage", "gate-frozen", "gate-scoped", "e2e-frozen")
     for agent in agents:
         docket.publish(agent, TOOLS)
     key = signing_key(directory, "bundle")
