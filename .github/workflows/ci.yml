@@ -43,4 +43,5 @@ jobs:
           docker build \
             --build-context contracts=../platform-ops/contracts \
             --build-context sdk=../agent-registry-sdk \
+            --build-context runner=../agent-runner \
             -t policy-service .
